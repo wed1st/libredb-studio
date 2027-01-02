@@ -7,7 +7,9 @@
 //   `<pid file>.installer`, and runs on until it is killed, or for a minute, far past every deadline a test sets, so
 //   a test that fails before it kills them leaves nothing running for long. Each file appears with its pid in it: a
 //   test reads it as soon as it exists, and an empty one would read as pid 0, the test's own process group to a kill.
+// - `leave <pid file>`: starts a grandchild as `hang` does, writes its pid into the file, and exits 0 without it.
 // - `wait <milliseconds>`: stays that long, then exits 0.
+// - `report <milliseconds>`: writes its report whole, says so on stdout, stays that long, then exits 7.
 // - `escape <seconds>`: starts a descendant in a process group of its own that holds this process's stdout open for that
 //   many seconds and then ends, and exits 0 at once, so the run's streams stay open after the installer itself ended.
 import { spawn } from "node:child_process";
@@ -31,7 +33,7 @@ if (mode === "echo") {
     written += text.length;
   }
   process.stdout.write(chunks.join(""), () => process.exit(0));
-} else if (mode === "hang") {
+} else if (mode === "hang" || mode === "leave") {
   const grandchild = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60_000)"], { stdio: "ignore" });
   const writePid = (file, pid) => {
     writeFileSync(`${file}.part`, String(pid));
@@ -39,9 +41,16 @@ if (mode === "echo") {
   };
   writePid(`${argument}.installer`, process.pid);
   writePid(argument, grandchild.pid);
+  if (mode === "leave") process.exit(0);
   setTimeout(() => process.exit(0), 60_000);
 } else if (mode === "wait") {
   setTimeout(() => process.exit(0), Number(argument));
+} else if (mode === "report") {
+  const file = process.argv[process.argv.indexOf("--report") + 1];
+  writeFileSync(`${file}.part`, "{}\n");
+  renameSync(`${file}.part`, file);
+  process.stdout.write("stub: reported\n");
+  setTimeout(() => process.exit(7), Number(argument));
 } else if (mode === "escape") {
   spawn(process.execPath, ["-e", `setTimeout(() => {}, ${Number(argument) * 1000})`], {
     stdio: ["ignore", "inherit", "inherit"],

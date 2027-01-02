@@ -14,6 +14,7 @@ import {
   ACCOUNTS,
   type DocumentTable,
   OWNER_CLAIMS,
+  PROVIDER_PACKAGES,
   sorted,
   STORAGE_META,
   STORE_TABLES,
@@ -74,6 +75,9 @@ export async function openLibreDbStore<P extends ServerStorageProvider>(wrap: (p
     async insertRaw(table: string, row: AnyRow): Promise<void> {
       const named = STORE_TABLES.find((each) => each.name === table) as unknown as DocumentTable<AnyRow>;
       insideStore(file, (tx) => named.insert(tx, row));
+    },
+    async keptPackages(): Promise<AnyRow[]> {
+      return insideStore(file, (tx) => PROVIDER_PACKAGES.rows(tx).map((row) => ({ ...row })));
     },
     async sql(statement: string): Promise<AnyRow[]> {
       const change = STATEMENTS[statement];

@@ -7,14 +7,19 @@
  * package this process admits; this file runs in its own process (tests/run-tests.ts).
  */
 import { afterAll, describe, expect, spyOn, test } from "bun:test";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import * as fs from "node:fs";
 import path from "node:path";
+import type { Readable } from "node:stream";
 import { LOCK_FILE_NAME } from "@/lib/provider-host/providers-lock-format";
+import { HELD_EDITOR_LANGUAGES } from "@/lib/db/held-editor-languages";
 import type { BootAdmission } from "@/lib/provider-host/boot";
 import * as providersLock from "@/lib/provider-host/providers-lock";
-import type { EditableEngine } from "../../helpers/package-catalog";
+import { type EditableEngine, withUrlForm } from "../../helpers/package-catalog";
 import { type SessionPackage, sessionPackageFiles } from "../../helpers/package-session-fixture";
-import { removeScratch, scratchDirectory } from "../../helpers/provider-artifacts";
+import { platformTimeoutMs } from "../../helpers/platform-timeout";
+import { FIXTURE_ENTRY, removeScratch, scratchDirectory } from "../../helpers/provider-artifacts";
 import {
   ADMISSION_RESULT_SCHEMA,
   type AdmissionResult,
@@ -175,6 +180,117 @@ describe("the child admission", () => {
     });
   });
 
+  /** An edit stating a query dialect, which is a tab type, with `row` beside its name. */
+  const dialect = (row: Record<string, unknown>) => (engine: EditableEngine) => {
+    engine.editor.dialect = { name: "acmeheldtab", withholdsSqlExport: true, ...row };
+    engine.editor.language = { queryLanguage: "json", monacoId: "json", accent: HELD_EDITOR_LANGUAGES.json.accent };
+    for (const member of ["sqlText", "sqlWriting", "migrationDdl"]) Reflect.deleteProperty(engine, member);
+  };
+
+  /** `pkg` with an entry that first writes the new file `marker`, and throws where `isBroken`. */
+  const marked = (pkg: SessionPackage, marker: string, isBroken = false): Planted => {
+    const entry = sessionPackageFiles(pkg)[FIXTURE_ENTRY];
+    const first = `import { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(marker)}, "ran");\n`;
+    const end = isBroken ? 'throw new Error("planted");\n' : "";
+    return { ...pkg, extra: { [FIXTURE_ENTRY]: `${first}${entry}${end}` } };
+  };
+
+  test("no shipped package is imported, and each still keeps its name, its engine ids, its alias, its tab and its scheme", async () => {
+    const shipped: readonly SessionPackage[] = [
+      { name: "@libredb/provider-held-name", engine: "acmeheldname" },
+      { name: "@libredb/provider-held-engine", engine: "acmeheldengine" },
+      {
+        name: "@libredb/provider-held-alias",
+        engine: "acmeheldalias",
+        edit: (engine) => {
+          engine.editor.fenceAliases = ["acmeheldfence"];
+        },
+      },
+      { name: "@libredb/provider-held-tab", engine: "acmeheldtabs", edit: dialect({}) },
+      {
+        name: "@libredb/provider-held-scheme",
+        engine: "acmeheldscheme",
+        edit: withUrlForm({ schemes: [["acmeheld", 4000, null]] }),
+      },
+    ];
+    counter += 1;
+    const marker = path.join(scratch, `ran-${counter}`);
+    const bundled = directory(
+      "bundled",
+      shipped.map((pkg) => marked(pkg, `${marker}-${pkg.engine}`)),
+    );
+    const takers: readonly (readonly [SessionPackage, string, string])[] = [
+      [
+        { name: "@libredb/provider-held-name", engine: "acmetakesname" },
+        "PROVIDER_ID_COLLISION",
+        "bundled-package-name",
+      ],
+      [
+        { name: "@libredb/provider-takes-engine", engine: "acmeheldengine" },
+        "PROVIDER_ID_COLLISION",
+        "bundled-package",
+      ],
+      [
+        {
+          name: "@libredb/provider-takes-alias",
+          engine: "acmetakesalias",
+          edit: (engine) => {
+            engine.editor.fenceAliases = ["acmeheldfence"];
+          },
+        },
+        "PROVIDER_CATALOG_CONFLICT",
+        "fence-alias",
+      ],
+      [
+        { name: "@libredb/provider-takes-tab", engine: "acmetakestab", edit: dialect({ offersCountQuery: true }) },
+        "PROVIDER_CATALOG_CONFLICT",
+        "query-dialect",
+      ],
+      [
+        {
+          name: "@libredb/provider-takes-scheme",
+          engine: "acmetakesscheme",
+          edit: withUrlForm({ schemes: [["acmeheld", 4001, null]] }),
+        },
+        "PROVIDER_CATALOG_CONFLICT",
+        "paste-scheme",
+      ],
+    ];
+    for (const [pkg, code, rule] of takers) {
+      const result = resultPath();
+      const operator = directory("operator", [pkg]);
+      // oxlint-disable-next-line no-await-in-loop -- each run spies on the console, so the runs go one at a time.
+      expect((await run(["--bundled", bundled, "--operator", operator, "--result", result])).code).toBe(3);
+      expect(readResult(result).refusals).toEqual([
+        { directory: "operator", name: pkg.name, version: "1.0.0", code, rule },
+      ]);
+    }
+    expect(fs.readdirSync(scratch).filter((name) => name.startsWith(path.basename(marker)))).toEqual([]);
+  });
+
+  test("a package of the operator's directory is imported, and one that throws is refused beside a shipped one that would throw too", async () => {
+    counter += 1;
+    const marker = path.join(scratch, `ran-${counter}`);
+    const bundled = directory("bundled", [
+      marked({ name: "@libredb/provider-shipped-broken", engine: "acmeshippedbroken" }, `${marker}-shipped`, true),
+    ]);
+    const operator = directory("operator", [
+      marked({ name: "@libredb/provider-fetched-broken", engine: "acmefetchedbroken" }, `${marker}-fetched`, true),
+    ]);
+    const result = resultPath();
+    expect((await run(["--bundled", bundled, "--operator", operator, "--result", result])).code).toBe(3);
+    expect(readResult(result).refusals).toEqual([
+      {
+        directory: "operator",
+        name: "@libredb/provider-fetched-broken",
+        version: "1.0.0",
+        code: "PROVIDER_LOAD_FAILED",
+        rule: "import-threw",
+      },
+    ]);
+    expect([fs.existsSync(`${marker}-shipped`), fs.existsSync(`${marker}-fetched`)]).toEqual([false, true]);
+  });
+
   test("a refused bundled package alone is listed and admits the operator directory, exit 0", async () => {
     const bundled = directory("bundled", [
       { name: "@libredb/provider-bundled-typed", engine: "acmebundledtyped", extra: TYPED },
@@ -233,6 +349,9 @@ describe("the child admission", () => {
       ["--bundled", bundled, "--bundled", bundled, "--operator", operator, "--result", result],
       ["--bundled", bundled, "--operator", operator, "--result", result, "--grants", result],
       ["--bundled", bundled, "--operator", operator, "--result", result, "extra"],
+      ["--bundled", bundled, "--operator", operator, "--result", result, "--progress-fd", "1"],
+      ["--bundled", bundled, "--operator", operator, "--result", result, "--progress-fd=3", "--progress-fd=3"],
+      ["--bundled", bundled, "--operator", operator, "--progress-fd=3"],
     ];
     for (const argv of lines) {
       expect(admitArguments(argv)).toBeNull();
@@ -240,12 +359,40 @@ describe("the child admission", () => {
       expect([argv, await run(argv)]).toEqual([argv, { code: 2, errors: [USAGE] }]);
     }
     expect(fs.existsSync(result)).toBe(false);
-    expect(admitArguments(["--operator", operator, "--result", result, "--bundled", bundled])).toEqual({
-      bundled,
-      operator,
-      result,
-    });
+    const read = { bundled, operator, result };
+    const argv = ["--operator", operator, "--result", result, "--bundled", bundled];
+    expect(admitArguments(argv)).toEqual({ ...read, saysProgress: false });
+    for (const flag of [["--progress-fd", "3"], ["--progress-fd=3"]]) {
+      expect(admitArguments([...flag, ...argv])).toEqual({ ...read, saysProgress: true });
+    }
   });
+
+  test(
+    "with --progress-fd 3 it says which package it is about to import before the package's first line runs, and when it is through",
+    async () => {
+      const program = path.resolve(import.meta.dir, "..", "..", "..", "scripts", "providers-admit.ts");
+      const words = async (packages: readonly Planted[]) => {
+        const argv = ["--bundled", directory("bundled", []), "--operator", directory("operator", packages)];
+        const child = spawn(process.execPath, [program, ...argv, "--result", resultPath(), "--progress-fd", "3"], {
+          stdio: ["ignore", "ignore", "ignore", "pipe"],
+        });
+        let said = "";
+        (child.stdio[3] as Readable).setEncoding("utf8").on("data", (text: string) => {
+          said += text;
+        });
+        const [code] = await once(child, "close");
+        return [code, said];
+      };
+      const first = { name: "@libredb/provider-says-first", engine: "acmesaysfirst" };
+      const ends = { name: "@libredb/provider-says-second", engine: "acmesayssecond" };
+      const files = sessionPackageFiles(ends);
+      const extra = { [FIXTURE_ENTRY]: `process.exit(0);\n${files[FIXTURE_ENTRY]}` };
+      const begun = `at ${first.name}@1.0.0\n`;
+      expect(await words([first])).toEqual([0, `${begun}end\n`]);
+      expect(await words([first, { ...ends, extra }])).toEqual([0, `${begun}at ${ends.name}@1.0.0\n`]);
+    },
+    platformTimeoutMs(60_000),
+  );
 
   test("a result file that exists is raised before any package is read, and a failure leaves no result", async () => {
     const bundled = directory("bundled", []);

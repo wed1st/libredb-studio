@@ -304,7 +304,7 @@ describe("operator-loader with the file source", () => {
     const postgres = () => servingCommittedPackages("provider-postgres");
     const catalog = Object.freeze({
       ...leavingOut(servingCommittedPackages("provider-postgres", "provider-kafka"), "kafka"),
-      unavailable: new Map([["acmegone", ["PROVIDER_LOAD_FAILED"]]]),
+      unavailable: new Map([["acmegone", { id: "acmegone", codes: ["PROVIDER_LOAD_FAILED"] }]]),
     });
     const entry = (id: string, type: string) => ({ id, name: id, type, host: "h.internal", roles: ["*"] });
     process.env.SEED_CONFIG_PATH = writeSeed([

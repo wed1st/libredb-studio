@@ -1,5 +1,5 @@
 import { changeAtRestart, isInSaved } from "@/components/admin/engines/engines-model";
-import { engineNames } from "@/lib/provider-install/engine-counts";
+import { canBeUsed, engineNames } from "@/lib/provider-install/engine-counts";
 import type { EngineNotInUse } from "@/lib/catalog/client-catalog";
 import type { EnginesAnswer } from "@/lib/provider-install/engines-answer-types";
 
@@ -14,7 +14,7 @@ export type UnusedLine =
   | { readonly kind: "none" };
 
 export function lineOf(answer: EnginesAnswer, engine: string): UnusedLine {
-  const row = answer.rows.find(({ state, engines }) => state !== "refused" && engines.some(({ id }) => id === engine));
+  const row = answer.rows.find((each) => canBeUsed(each) && each.engines.some(({ id }) => id === engine));
   if (row === undefined) return { kind: "none" };
   if (row.engines.some(({ id, inUse }) => id === engine && inUse)) return { kind: "running" };
   if (!answer.access.writable) return { kind: "none" };

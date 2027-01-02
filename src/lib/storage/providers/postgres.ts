@@ -24,6 +24,11 @@ import { PASSKEY_COLUMNS, PASSKEY_COLUMNS_OF_C, passkeyFromRow, type PasskeyRow 
 import {
   connectionEnginesOf,
   historyRow,
+  keepPackageSql,
+  KEPT_PACKAGE_COLUMNS,
+  keptPackageFromRow,
+  type KeptPackageRow,
+  keptPackageValues,
   PLAN_COLUMNS,
   planFromRow,
   planValues,
@@ -41,6 +46,7 @@ import {
   setVersionFromRow,
   setVersionValues,
 } from "../provider-set-row";
+import { packagesNeeded, replacesCatalog } from "../kept-packages";
 import {
   boundedColumn,
   boundedSealed,
@@ -54,11 +60,13 @@ import type {
   AccountUpdateOptions,
   AccountWriteOptions,
   DeploymentMetaInitResult,
+  KeptPackage,
   LegacyUserConfigRow,
   OwnerClaimOffer,
   OwnerClaimRefusal,
   OwnerConnectionsReseal,
   OwnerRowsMove,
+  PackageKey,
   PasskeyMatch,
   PasskeyRegistrationWrite,
   PasskeyRemovalWrite,
@@ -104,6 +112,7 @@ import {
 import type { DatabaseConnection } from "@/lib/types";
 import { legacyRowIsAdmin } from "@/lib/masking-policy-config";
 import { readSchemaName } from "../schema-name";
+import { CATALOG_PACKAGE } from "@/lib/provider-install/package-rules";
 import { logger } from "@/lib/logger";
 import { storagePoolConfig } from "../pool-config";
 
@@ -152,6 +161,7 @@ const STORE_TABLES = [
   "provider_set_versions",
   "provider_set_plans",
   "provider_replicas",
+  "provider_packages",
   "storage_owner_claims",
   "settings_versions",
   "settings_secrets",
@@ -168,6 +178,20 @@ const STORAGE_SCHEMA_LOCK = "5506040262901908051";
 const SETTINGS_COLUMNS = `version, ${boundedColumn("document")}, ${boundedColumn("signature")}`;
 /** How long a read that a request waits for may take, each statement of a save, and each of a replica's report. */
 const SETTINGS_READ_MS = 2000;
+
+/**
+ * How long the read of the kept packages may take: they are megabytes, and downloading them is the other way. Also how
+ * long their write may stand still between two statements.
+ */
+const KEPT_READ_MS = 10_000;
+
+/** How many versions of the set the deletion of kept packages reads at first. */
+const HISTORY_PART = 16;
+
+/** `keys` as the two parameters that `unnest` makes rows of again. */
+function keyColumns(keys: readonly PackageKey[]): [string[], string[]] {
+  return [keys.map(({ name }) => name), keys.map(({ version }) => version)];
+}
 
 // PostgreSQL SQLSTATE insufficient_privilege.
 const INSUFFICIENT_PRIVILEGE = "42501";
@@ -196,6 +220,7 @@ export class PostgresStorageProvider implements SealableStorageProvider {
     providerSetVersions: string;
     providerSetPlans: string;
     providerReplicas: string;
+    providerPackages: string;
     ownerClaims: string;
     settingsVersions: string;
     settingsSecrets: string;
@@ -214,6 +239,7 @@ export class PostgresStorageProvider implements SealableStorageProvider {
       providerSetVersions: this.qualify("provider_set_versions"),
       providerSetPlans: this.qualify("provider_set_plans"),
       providerReplicas: this.qualify("provider_replicas"),
+      providerPackages: this.qualify("provider_packages"),
       ownerClaims: this.qualify("storage_owner_claims"),
       settingsVersions: this.qualify("settings_versions"),
       settingsSecrets: this.qualify("settings_secrets"),
@@ -358,6 +384,16 @@ export class PostgresStorageProvider implements SealableStorageProvider {
           detail          TEXT,
           booted_at       TEXT NOT NULL,
           seen_at         TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS ${this.tables.providerPackages} (
+          name      TEXT NOT NULL,
+          version   TEXT NOT NULL,
+          integrity TEXT NOT NULL,
+          archive   TEXT NOT NULL,
+          proof     TEXT,
+          engines   TEXT NOT NULL,
+          kept_at   TEXT NOT NULL,
+          PRIMARY KEY (name, version)
         );
         CREATE TABLE IF NOT EXISTS ${this.tables.ownerClaims} (
           legacy_key     TEXT NOT NULL,
@@ -869,7 +905,17 @@ export class PostgresStorageProvider implements SealableStorageProvider {
     return row ? setVersionFromRow(row) : null;
   }
 
-  async writeProviderPlan(plan: StoredProviderPlan, purgeExpiredBefore: string): Promise<void> {
+  /**
+   * `ProviderSetStore.writeProviderPlan`: one transaction that writes the plan rows first and then takes the versions
+   * table, in the order `applyProviderPlan` takes them. Who holds that table alone writes kept packages, so two plans at
+   * once, or a plan and an apply, each read what the other left before they delete.
+   */
+  async writeProviderPlan(
+    plan: StoredProviderPlan,
+    purgeExpiredBefore: string,
+    kept: readonly KeptPackage[],
+    unproven?: string,
+  ): Promise<void> {
     this.ensurePool();
     await this.transaction(async (client) => {
       await client.query(`DELETE FROM ${this.tables.providerSetPlans} WHERE expires_at < $1`, [purgeExpiredBefore]);
@@ -877,6 +923,8 @@ export class PostgresStorageProvider implements SealableStorageProvider {
         `INSERT INTO ${this.tables.providerSetPlans} (${PLAN_COLUMNS}) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
         planValues(plan),
       );
+      await this.keep(client, kept, unproven);
+      await this.deleteUnneededPackages(client, plan.createdAt);
     });
   }
 
@@ -909,6 +957,7 @@ export class PostgresStorageProvider implements SealableStorageProvider {
       if (plan.expiresAt <= apply.now) throw new ProviderSetConflict("plan-expired");
       const written = await this.appendSetVersion(client, { ...plan, author: apply.author, now: apply.now });
       await client.query(`DELETE FROM ${this.tables.providerSetPlans} WHERE id = $1`, [plan.id]);
+      await this.deleteUnneededPackages(client, apply.now);
       return written;
     });
   }
@@ -926,12 +975,17 @@ export class PostgresStorageProvider implements SealableStorageProvider {
     });
   }
 
+  /** Until the transaction ends, no other one writes a version or a kept package; reads go on. */
+  private async takeSetVersions(client: PoolClient): Promise<void> {
+    await client.query(`LOCK TABLE ${this.tables.providerSetVersions} IN EXCLUSIVE MODE`);
+  }
+
   /**
    * Takes the versions table, then writes the version `save` makes, unless its base is not the highest. The highest is
    * read in a statement of its own after the lock: only such a statement sees what the save before this one committed.
    */
   private async appendSetVersion(client: PoolClient, save: ProviderSetSave): Promise<ProviderSetVersion> {
-    await client.query(`LOCK TABLE ${this.tables.providerSetVersions} IN EXCLUSIVE MODE`);
+    await this.takeSetVersions(client);
     const highest = await client.query(
       `SELECT COALESCE(MAX(version), 0) AS version FROM ${this.tables.providerSetVersions}`,
     );
@@ -944,6 +998,85 @@ export class PostgresStorageProvider implements SealableStorageProvider {
       setVersionValues(written),
     );
     return written;
+  }
+
+  /** The start waits for this read, so one that is never answered ends after KEPT_READ_MS and drops its connection. */
+  async readKeptPackages(wanted: readonly PackageKey[]): Promise<KeptPackage[]> {
+    this.ensurePool();
+    const query: LimitedQuery = {
+      text: `SELECT ${KEPT_PACKAGE_COLUMNS} FROM ${this.tables.providerPackages} WHERE name = $1 OR (name, version) IN (SELECT * FROM unnest($2::text[], $3::text[]))`,
+      values: [CATALOG_PACKAGE, ...keyColumns(wanted)],
+      query_timeout: KEPT_READ_MS,
+    };
+    const { rows } = await this.pool!.query(query);
+    return (rows as KeptPackageRow[]).map(keptPackageFromRow);
+  }
+
+  /**
+   * `ProviderSetStore.keepPackages`: one transaction that takes the versions table, as every writer of kept packages
+   * does. The server ends a statement that takes longer than one of a save may, so a start never waits on a lock that
+   * another program holds. It also ends the transaction where the next statement does not come within KEPT_READ_MS: the
+   * start has gone on by then, and a connection that died would hold that table against every later save.
+   */
+  async keepPackages(rows: readonly KeptPackage[], unproven?: string): Promise<void> {
+    this.ensurePool();
+    await this.transaction(async (client) => {
+      await client.query(`SET LOCAL statement_timeout = ${SETTINGS_READ_MS}`);
+      await client.query(`SET LOCAL idle_in_transaction_session_timeout = ${KEPT_READ_MS}`);
+      await this.keep(client, rows, unproven);
+    });
+  }
+
+  /** Takes the versions table, then writes `rows` beside the kept packages. */
+  private async keep(client: PoolClient, rows: readonly KeptPackage[], unproven?: string): Promise<void> {
+    await this.takeSetVersions(client);
+    for (const row of rows) {
+      if (row.name === CATALOG_PACKAGE) {
+        const others = [row.name, row.version];
+        // oxlint-disable-next-line no-await-in-loop -- one statement at a time on the transaction's client.
+        const held = await client.query(
+          `SELECT version FROM ${this.tables.providerPackages} WHERE name = $1 AND version <> $2`,
+          others,
+        );
+        if (!replacesCatalog((held.rows as { version: string }[])[0]?.version, row.version, unproven)) continue;
+        // oxlint-disable-next-line no-await-in-loop -- as above.
+        await client.query(`DELETE FROM ${this.tables.providerPackages} WHERE name = $1 AND version <> $2`, others);
+      }
+      // oxlint-disable-next-line no-await-in-loop -- as above.
+      await client.query(
+        keepPackageSql(this.tables.providerPackages, "$1, $2, $3, $4, $5, $6, $7"),
+        keptPackageValues(row),
+      );
+    }
+  }
+
+  /**
+   * Deletes every kept package that neither the versions nor the plans open at `now` need. The caller holds the versions
+   * table, and both are read in statements of their own after that lock. The history is read from its newest end, in
+   * parts that grow, until the rule has what it needs.
+   */
+  private async deleteUnneededPackages(client: PoolClient, now: string): Promise<void> {
+    const plans = await client.query(`SELECT document FROM ${this.tables.providerSetPlans} WHERE expires_at > $1`, [
+      now,
+    ]);
+    const documents = (result: { rows: unknown[] }) =>
+      (result.rows as { document: string }[]).map((row) => row.document);
+    for (let limit = HISTORY_PART; ; limit *= 4) {
+      // oxlint-disable-next-line no-await-in-loop -- a longer part is read only when the one before it was too short.
+      const versions = await client.query(
+        `SELECT document FROM ${this.tables.providerSetVersions} ORDER BY version DESC LIMIT $1`,
+        [limit],
+      );
+      const needed = packagesNeeded(documents(versions), documents(plans));
+      if (needed === null) return;
+      if (!needed.hasStepBack && versions.rows.length === limit) continue;
+      // oxlint-disable-next-line no-await-in-loop -- the last statement: the loop ends with it.
+      await client.query(
+        `DELETE FROM ${this.tables.providerPackages} WHERE name <> $1 AND (name, version) NOT IN (SELECT * FROM unnest($2::text[], $3::text[]))`,
+        [CATALOG_PACKAGE, ...keyColumns(needed.packages)],
+      );
+      return;
+    }
   }
 
   async readProviderSetHistory(limit: number): Promise<ProviderSetHistoryRow[]> {

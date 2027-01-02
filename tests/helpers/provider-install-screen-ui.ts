@@ -9,6 +9,7 @@ import type {
   RolloutAnswer,
   RolloutReplica,
 } from "@/components/admin/providers/screen-types";
+import { newestThatFits } from "@/lib/provider-install/fitting";
 import type { ProviderSetVersionSummary } from "@/lib/storage/types";
 
 export const DIGEST_ONE = "1".repeat(64);
@@ -26,6 +27,7 @@ export function catalogRow(overrides: Partial<CatalogAnswerRow> = {}): CatalogAn
     withdrawn: null,
     installable: true,
     reasons: [],
+    needs: null,
     inSet: null,
     ...overrides,
   };
@@ -34,9 +36,25 @@ export function catalogRow(overrides: Partial<CatalogAnswerRow> = {}): CatalogAn
 export function catalogAnswer(
   rows: readonly CatalogAnswerRow[] = [catalogRow()],
   unlisted: CatalogAnswer["unlisted"] = [],
+  catalog: Partial<CatalogAnswer["catalog"]> = {},
 ): CatalogAnswer {
+  const packages = [...Map.groupBy(rows, ({ name }) => name)].map(([name, versions]) => {
+    const { fits, beyond } = newestThatFits(versions);
+    const sentence = beyond?.reasons[0]?.sentence ?? "";
+    return { name, fits: fits?.version ?? null, beyond: beyond && { version: beyond.version, sentence } };
+  });
   return {
-    catalog: { version: "1.3.1", sequence: 15, integrity: INTEGRITY },
+    catalog: {
+      version: "1.3.1",
+      sequence: 15,
+      integrity: INTEGRITY,
+      date: "2026-12-10T08:30:00.000Z",
+      from: "registry",
+      problem: null,
+      isOld: false,
+      ...catalog,
+    },
+    packages,
     readAt: "2026-12-15T10:00:00.000Z",
     rows,
     unlisted,
@@ -128,6 +146,7 @@ export function planAnswer(overrides: Partial<PlanAnswer> = {}): PlanAnswer {
       memory: { packagesAdded: 1, bootHeapMb: 0.8, installerPeakMib: 152, containerLimit: { kind: "unknown" } },
     },
     removal: null,
+    catalogKept: null,
     ...overrides,
   };
 }

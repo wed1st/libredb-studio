@@ -5,12 +5,15 @@
 import type { CatalogWithdrawal } from "@/lib/provider-install/catalog";
 import type { PackageClaims } from "@/lib/provider-install/grant-claims";
 import type { ProviderInstallFailure } from "@/lib/provider-install/install-outcome";
+import type { NeededStudio } from "@/lib/provider-install/needs";
+import type { CatalogOrigin } from "@/lib/provider-install/newest-catalog";
 import type { RemovalWarning } from "@/lib/provider-install/removal-warning";
 import type {
   CatalogPin,
   CatalogRowReason,
   InstallReport,
   InstallReportPackage,
+  RegistryProblem,
   RunRefusal,
 } from "@/lib/provider-install/report";
 import type { RestartCost } from "@/lib/provider-install/restart-cost";
@@ -32,6 +35,8 @@ export interface CatalogAnswerRow {
   readonly native: boolean;
   readonly stateDirectory: boolean;
   readonly withdrawn: CatalogWithdrawal | null;
+  /** The Studio this version needs, where this one is too old for it. */
+  readonly needs: NeededStudio | null;
   readonly installable: boolean;
   readonly reasons: readonly CatalogRowReason[];
   readonly inSet: "same" | "other-version" | null;
@@ -39,11 +44,27 @@ export interface CatalogAnswerRow {
 
 /** GET /api/admin/providers/catalog. */
 export interface CatalogAnswer {
-  readonly catalog: CatalogPin;
+  readonly catalog: CatalogPin & {
+    /** When it was signed, null for one that states no time. */
+    readonly date: string | null;
+    readonly from: CatalogOrigin;
+    /** What the registry did in place of giving its catalog, and what the installer says of it. */
+    readonly problem: (RegistryProblem & { readonly sentence: string }) | null;
+    /** Whether it is more than thirty days old by the server's clock. */
+    readonly isOld: boolean;
+  };
   readonly readAt: string;
   readonly rows: readonly CatalogAnswerRow[];
+  readonly packages: readonly PackageVersions[];
   /** Each desired set package the catalog has no row of: its version gone from the catalog, or its name. */
   readonly unlisted: readonly UnlistedPackage[];
+}
+
+/** The newest version of a package that fits this Studio, and the one above it that needs a newer Studio. */
+export interface PackageVersions {
+  readonly name: string;
+  readonly fits: string | null;
+  readonly beyond: { readonly version: string; readonly sentence: string } | null;
 }
 
 /** A desired set package the catalog does not list, which can still be removed. */
@@ -99,6 +120,16 @@ export interface PlanAnswer {
   readonly report: PlanReport;
   readonly claims: readonly PackageClaims[];
   readonly restartCost: RestartCost;
+  /**
+   * The catalog a removal or a revert was planned with where the registry gave none that can be used, and its day; else
+   * null.
+   */
+  readonly catalogKept:
+    | (RegistryProblem & {
+        readonly version: string;
+        readonly date: string | null;
+      })
+    | null;
   /** Null for any action but a removal, and for the removal of a package Studio ships, whose engines stay. */
   readonly removal: (RemovalWarning & { readonly enginesKnown: boolean }) | null;
 }

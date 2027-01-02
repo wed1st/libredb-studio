@@ -29,6 +29,14 @@ async function openSqliteStore(wrap: (provider: SQLiteStorageProvider) => Server
   const store: ProviderSetContractStore = {
     provider,
     peer: open,
+    async keptPackages() {
+      const side = new Database(file);
+      try {
+        return side.prepare("SELECT * FROM provider_packages").all() as Record<string, unknown>[];
+      } finally {
+        side.close();
+      }
+    },
     async insertRaw(table, row) {
       const side = new Database(file);
       try {
@@ -98,7 +106,7 @@ describe("SQLite provider set store contract, through the credential decorator",
 });
 
 describe("SQLite provider set tables on a store that existed before them", () => {
-  test("initialize adds the three tables empty and records no credential envelope row on the existing store", async () => {
+  test("initialize adds the four tables empty and records no credential envelope row on the existing store", async () => {
     const dir = mkdtempSync(join(tmpdir(), "libredb-sqlite-provider-set-upgrade-"));
     const file = join(dir, "store.db");
     try {
@@ -129,6 +137,7 @@ describe("SQLite provider set tables on a store that existed before them", () =>
           .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'provider_%' ORDER BY name")
           .all() as { name: string }[];
         expect(tables.map((table) => table.name)).toEqual([
+          "provider_packages",
           "provider_replicas",
           "provider_set_plans",
           "provider_set_versions",

@@ -565,6 +565,26 @@ describe("engines/list", () => {
     }
   });
 
+  it("lists no engine whose package is not loaded", () => {
+    const served = plantedPackageCatalog();
+    const listed = (): unknown => backend({ enabledProviderTypes: () => null }).handlers.listEngines({});
+    try {
+      replaceServerCatalog(served);
+      const before = listed();
+      const away = {
+        id: "acmeaway",
+        name: "Acme Away",
+        products: [],
+        codes: ["not-loaded"],
+        why: "not-loaded",
+      } as const;
+      replaceServerCatalog({ ...served, unavailable: new Map([[away.id, away]]) });
+      assert.deepEqual(listed(), before);
+    } finally {
+      forgetServerCatalog();
+    }
+  });
+
   it("refuses params that are not an empty object", () => {
     const { handlers } = backend();
     for (const params of [{ a: 1 }, null, [], undefined]) {

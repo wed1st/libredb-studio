@@ -37,6 +37,7 @@ import { providerError } from "@libredb/provider-sdk/errors";
 import { logger } from "@/lib/logger";
 import { resetCache } from "@/lib/seed";
 import { rowsWithNonFiniteWords } from "@/lib/api/non-finite-rows";
+import { forgetWaitingEngines, recordWaitingEngines } from "@/lib/provider-host/waiting-engines";
 import { HOST_DEFECT_PREFIX } from "@/lib/provider-host/access";
 import { createHostCore } from "@/lib/provider-host/core/host-core";
 import { installHostCore } from "@/lib/provider-host/instance";
@@ -1918,7 +1919,7 @@ describe("POST /api/db/query on an engine a provider package serves", () => {
     forgetServerCatalog();
     installServerCatalog({
       engines: new Map([...composeServerCatalog([], [], STUDIO_GRANT_REGISTER).engines, ...engines]),
-      unavailable: new Map([["acmeqgone", Object.freeze(["PROVIDER_LOAD_FAILED"])]]),
+      unavailable: new Map([["acmeqgone", { id: "acmeqgone", codes: ["PROVIDER_LOAD_FAILED"] }]]),
       unloadedFieldClasses: new Map(),
       notInUse: new Map(),
     });
@@ -1928,6 +1929,45 @@ describe("POST /api/db/query on an engine a provider package serves", () => {
     const unknown = await post({ connection: connectionOf("acmeqnone"), sql: "SELECT 1" });
     expect([unknown.status, unknown.body.code]).toEqual([400, "PROVIDER_UNKNOWN"]);
   });
+
+  for (const role of ["user", "admin"]) {
+    test(`to ${role}, an engine whose package is not loaded, or opens after the restart, says so and gives no reason`, async () => {
+      principal.role = role;
+      const away = {
+        id: "acmeqaway",
+        name: "Acme Away",
+        products: [],
+        codes: ["not-loaded"],
+        why: "not-loaded",
+      } as const;
+      forgetServerCatalog();
+      installServerCatalog({
+        engines,
+        unavailable: new Map([[away.id, away]]),
+        unloadedFieldClasses: new Map(),
+        notInUse: new Map(),
+      });
+      recordWaitingEngines("d1", [{ id: "acmeqsoon", name: "Acme Soon", products: [] }]);
+      try {
+        const answers = [];
+        for (const engine of ["acmeqaway", "acmeqsoon"]) {
+          // oxlint-disable-next-line no-await-in-loop -- one request at a time, as a person sends them.
+          const { status, body } = await post({ connection: connectionOf(engine), sql: "SELECT 1" });
+          answers.push([status, body.code, body.error]);
+        }
+        expect(answers).toEqual([
+          [
+            503,
+            "PROVIDER_UNAVAILABLE",
+            "The provider package for Acme Away was not loaded when Studio started. An administrator finds the reason under Admin, Engines.",
+          ],
+          [503, "PROVIDER_UNAVAILABLE", "Acme Soon is installed. It opens when Studio restarts."],
+        ]);
+      } finally {
+        forgetWaitingEngines();
+      }
+    });
+  }
 });
 
 describe("POST /api/db/query asks a provider package's engine for a plan", () => {

@@ -38,7 +38,7 @@ import {
   MALFORMED_TYPE_SENTENCE,
   notInUseTypeSentence,
   UNTYPED_CAPABILITIES_SENTENCE,
-  unavailableTypeSentence,
+  unavailableSentence,
   unknownTypeSentence,
 } from "@/lib/db/type-id-sentences";
 
@@ -246,11 +246,28 @@ export interface ClientEngine {
   readonly agentRail: ClientAgentRail | null;
 }
 
-/** An engine only refused packages name, with the codes they were refused with and no package name. */
-export interface UnavailableEngine {
+/** An engine only refused packages that Studio ships name, with the codes they were refused with and no package name. */
+export interface RefusedEngine {
   readonly id: string;
   readonly codes: readonly string[];
+  readonly why?: undefined;
 }
+
+/**
+ * An engine of an installed package that this server did not load (`not-loaded`), or loads at its next start (`waits`),
+ * with its display name and its compatible products. `codes` holds `why` alone: no reason is told here, since everybody
+ * who signed in reads it, and an older page in an open browser asks for a code.
+ */
+export interface EngineAway {
+  readonly id: string;
+  readonly codes: readonly string[];
+  readonly name: string;
+  readonly products: readonly string[];
+  readonly why: "not-loaded" | "waits";
+}
+
+/** An engine no admitted package serves. */
+export type UnavailableEngine = RefusedEngine | EngineAway;
 
 /**
  * An engine that is on the server and not in use, as a list and a search name it: its display name, the compatible
@@ -290,7 +307,8 @@ export interface LoginCatalogFacts {
 
 /**
  * Why `engineRefusal` refuses a value, with the `word` a list shows beside a connection of it: one of the three FND-1
- * reasons, an engine only refused packages name, or an engine that is on the server and not in use.
+ * reasons, an engine only refused packages name, one that is on the server and not in use, or one of an installed package
+ * that is not loaded or opens at the next start.
  */
 export type EngineRefusal =
   | (TypeIdRefusal & { readonly word: "Unavailable" })
@@ -307,7 +325,21 @@ export type EngineRefusal =
       readonly codes: readonly string[];
       readonly sentence: string;
       readonly word: "Unavailable";
-    };
+    }
+  | AwayRefusal;
+
+/** Why an engine of an installed package is refused: it was not loaded, or opens at the next start. */
+export interface AwayRefusal {
+  readonly reason: EngineAway["why"];
+  readonly typeId: string;
+  readonly name: string;
+  readonly codes: readonly string[];
+  readonly sentence: string;
+  readonly word: "Not loaded" | "After restart";
+}
+
+/** The word a list shows beside a connection of such an engine. */
+const AWAY_WORDS = { "not-loaded": "Not loaded", waits: "After restart" } as const;
 
 /** A catalog's engines by id, served, unavailable and not in use. */
 interface CatalogIndex {
@@ -362,6 +394,7 @@ export function engineOf(catalog: ClientCatalog, value: unknown): ClientEngine |
 /**
  * null for an id `catalog` serves; otherwise why it is refused, in this order: absent (undefined, null or ""),
  * malformed (not a string), unavailable (an id only refused packages name, with its codes and the server's sentence),
+ * not loaded or waiting (an engine of an installed package, with its name and the server's sentence),
  * not in use (with its name and the server's sentence), unknown.
  *
  * @throws {Error} For a catalog that names an id twice, in one list or in two: a host defect.
@@ -381,13 +414,9 @@ function unservedRefusal(catalog: ClientCatalog, value: unknown): EngineRefusal 
   const index = indexOf(catalog);
   const unavailable = index.unavailable.get(value);
   if (unavailable !== undefined) {
-    return {
-      reason: "unavailable",
-      typeId: value,
-      codes: unavailable.codes,
-      sentence: unavailableTypeSentence(value, unavailable.codes),
-      word: "Unavailable",
-    };
+    const refused = { typeId: value, codes: unavailable.codes, sentence: unavailableSentence(unavailable) };
+    if (unavailable.why === undefined) return { ...refused, reason: "unavailable", word: "Unavailable" };
+    return { ...refused, reason: unavailable.why, name: unavailable.name, word: AWAY_WORDS[unavailable.why] };
   }
   const unused = index.notInUse.get(value);
   if (unused !== undefined) {
@@ -407,6 +436,8 @@ export function engineRefusalError(
 ): UnknownProviderError | ProviderUnavailableError | EngineNotInUseError {
   switch (refusal.reason) {
     case "unavailable":
+    case "not-loaded":
+    case "waits":
       return new ProviderUnavailableError(refusal.sentence, refusal.typeId, refusal.codes);
     case "not-in-use":
       return new EngineNotInUseError(refusal.name, refusal.typeId);

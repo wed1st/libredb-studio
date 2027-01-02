@@ -181,6 +181,7 @@ import type { HostReading } from "./connection-field-rules";
 import type { SqlGrammar } from "@libredb/provider-sdk/sql";
 import type { SqlWritingSpec } from "@/lib/db/sql-writing/types";
 import type { EngineGrants, GrantedFieldClass } from "@/lib/db/claim-grants";
+import type { UnavailableEngine } from "@/lib/catalog/client-catalog";
 import type { HostPaging } from "@/lib/db/host-paging";
 import type { ReadQueryForms } from "@/lib/sql/read-query-forms";
 import type { DestructiveVocabulary } from "@/lib/db/destructive-vocabulary";
@@ -197,6 +198,7 @@ import type {
 } from "@/lib/db/engine-catalog/projection";
 import type { MaintenanceOperation, StateDirectoryDeclaration } from "@/lib/db/types";
 import type { DatabaseConnection } from "@/lib/types";
+import { waitingEngines } from "@/lib/provider-host/waiting-engines";
 import { admitted } from "./admitted";
 import { readEnabledProviders } from "./enabled-providers";
 import {
@@ -215,7 +217,7 @@ import {
   setServerCatalogSlot,
 } from "./server-catalog-slot";
 import { typeIdRefusal } from "./type-id";
-import { quoteTypeId, unavailableTypeSentence } from "./type-id-sentences";
+import { quoteTypeId, unavailableSentence } from "./type-id-sentences";
 
 declare const ENGINE: unique symbol;
 
@@ -633,8 +635,8 @@ export interface UnusedEngine {
 /** The composed catalog: every engine's record, and what the server knows of the engines it does not serve. */
 export interface ServerCatalog {
   readonly engines: ReadonlyMap<string, EngineRecord>;
-  /** The codes of the refused packages naming each engine no admitted package serves. */
-  readonly unavailable: ReadonlyMap<string, readonly string[]>;
+  /** Each engine no admitted package serves, by id: of a refused package, or of an installed one that is not loaded. */
+  readonly unavailable: ReadonlyMap<string, UnavailableEngine>;
   /**
    * The engines that are not in use, by id: those of admitted packages, then those of the packages boot left out of the
    * import, since none of their engines is in use.
@@ -651,7 +653,7 @@ export interface ServerCatalog {
 /** What the server knows of a connection's type. */
 export type ServerEngine =
   | { readonly kind: "served"; readonly engine: EngineRecord }
-  | { readonly kind: "unavailable"; readonly id: string; readonly codes: readonly string[] }
+  | { readonly kind: "unavailable"; readonly engine: UnavailableEngine }
   | { readonly kind: "not-in-use"; readonly id: string; readonly name: string }
   | { readonly kind: "refused"; readonly refusal: TypeIdRefusal };
 
@@ -676,15 +678,38 @@ export function servedEngines(): ReadonlyMap<string, EngineRecord> {
 }
 
 /** No engine is unavailable while nothing is installed: no package was refused. */
-const NO_UNAVAILABLE_ENGINES: ReadonlyMap<string, readonly string[]> = new Map();
+const NO_UNAVAILABLE_ENGINES: ReadonlyMap<string, UnavailableEngine> = new Map();
 
 /**
- * The ids only refused packages name, each with the codes they were refused with, sorted, in catalog order: the
- * installed catalog's Map, or an empty Map with nothing installed.
+ * The engines no admitted package serves, by id: those only refused packages name, each with the codes they were refused
+ * with, sorted, in catalog order, then those of installed packages that are not loaded. The installed catalog's Map, or
+ * an empty Map with nothing installed.
  */
-export function unavailableEngines(): ReadonlyMap<string, readonly string[]> {
+export function unavailableEngines(): ReadonlyMap<string, UnavailableEngine> {
   return installed()?.unavailable ?? NO_UNAVAILABLE_ENGINES;
 }
+
+/**
+ * `unavailableEngines` with the engines that open at the next start, whose package was installed after this process
+ * started (src/lib/provider-host/waiting-engines.ts): also one this process did not load, whose package has another
+ * version now. An engine this server has stays what it is. The installed catalog's Map while nothing waits.
+ */
+export function unavailableNow(): ReadonlyMap<string, UnavailableEngine> {
+  const unavailable = unavailableEngines();
+  const waiting = waitingEngines().filter(
+    ({ id }) =>
+      !servedEngines().has(id) &&
+      !notInUseEngines().has(id) &&
+      (!unavailable.has(id) || unavailable.get(id)?.why === "not-loaded"),
+  );
+  if (waiting.length === 0) return unavailable;
+  return new Map([
+    ...unavailable,
+    ...waiting.map((engine) => [engine.id, { ...engine, codes: WAITS_CODES, why: "waits" }] as const),
+  ]);
+}
+
+const WAITS_CODES: readonly string[] = Object.freeze(["waits"]);
 
 /** No engine is known and not in use while nothing is installed. */
 const NO_UNUSED_ENGINES: ReadonlyMap<string, UnusedEngine> = Object.freeze(new Map<string, UnusedEngine>());
@@ -713,8 +738,8 @@ type UnservedEngine = Exclude<ServerEngine, { readonly kind: "served" }>;
 function unservedEngine(value: unknown): UnservedEngine {
   const catalog = installed();
   if (typeof value === "string") {
-    const codes = catalog?.unavailable.get(value);
-    if (codes !== undefined) return { kind: "unavailable", id: value, codes };
+    const engine = unavailableNow().get(value);
+    if (engine !== undefined) return { kind: "unavailable", engine };
     const unused = catalog?.notInUse.get(value);
     if (unused !== undefined) return { kind: "not-in-use", id: value, name: unused.name };
   }
@@ -737,7 +762,7 @@ export function serverEngine(value: unknown): ServerEngine {
 function notServedRefusal(engine: UnservedEngine): DatabaseConfigError {
   switch (engine.kind) {
     case "unavailable":
-      return new ProviderUnavailableError(unavailableTypeSentence(engine.id, engine.codes), engine.id, engine.codes);
+      return new ProviderUnavailableError(unavailableSentence(engine.engine), engine.engine.id, engine.engine.codes);
     case "not-in-use": {
       const enabled = readEnabledProviders();
       return enabled.kind === "refused" ? enabled.error : new EngineNotInUseError(engine.name, engine.id);

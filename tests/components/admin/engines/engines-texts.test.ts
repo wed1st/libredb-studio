@@ -278,7 +278,7 @@ describe("what is wrong with the variable", () => {
         tone: "warning",
         text: "LIBREDB_ENABLED_PROVIDERS names engines this server does not have: postgre, mongo. The other 2 are in use.",
       },
-      { tone: "warning", text: "Refused at start: odd." },
+      { tone: "warning", text: "Not loaded at start: odd." },
     ]);
     expect(variableTexts(enginesAnswer(one, { unknownNames: ["x"] }))).toEqual([]);
   });
@@ -299,12 +299,12 @@ describe("what is wrong with the variable", () => {
       ],
     ]);
     expect(text([], ["odd"])).toEqual([
-      ["danger", "LIBREDB_ENABLED_PROVIDERS names no engine that can be opened. Refused at start: odd."],
+      ["danger", "LIBREDB_ENABLED_PROVIDERS names no engine that can be opened. Not loaded at start: odd."],
     ]);
     expect(text(["postgre"], ["odd"])).toEqual([
       [
         "danger",
-        "LIBREDB_ENABLED_PROVIDERS names no engine that can be opened. Refused at start: odd. Not on this server: postgre.",
+        "LIBREDB_ENABLED_PROVIDERS names no engine that can be opened. Not loaded at start: odd. Not on this server: postgre.",
       ],
     ]);
   });
@@ -332,6 +332,12 @@ describe("what is worth knowing", () => {
       return neutralTexts(enginesAnswer(rows, { ...savedVersion(2), connections }));
     };
     expect(closed(storedConnections("kafka", 3), storedConnections("gone", 1))).toEqual([]);
+    // One whose package waits for the restart or was not loaded: its row says so, and the notice would say it is not used.
+    for (const state of ["waiting", "not-loaded"] as const) {
+      const connections = { ...noConnections, stored: storedConnections("kafka", 2) };
+      const away = unusedRow("kafka", { saved: true, state });
+      expect(neutralTexts(enginesAnswer([chosen, away], { ...savedVersion(2), connections }))).toEqual([]);
+    }
     expect(closed(storedConnections("e1", 1))).toEqual([
       "1 connection cannot be opened, because its engine is not in use: E1 (1).",
     ]);
@@ -369,6 +375,14 @@ test("what stands beside the names of a row", () => {
   const refused = { state: "refused", origin: "operator" } as const;
   const cannot = ["not shipped with Studio", "cannot be used, see Provider packages below"];
   expect(texts(unusedRow("odd", refused), savedVersion(1))).toEqual(cannot);
+  const installed = { origin: "operator" } as const;
+  expect(texts(unusedRow("a", { ...installed, state: "not-loaded" }))).toEqual([
+    "not shipped with Studio",
+    "not loaded, see Provider packages below",
+  ]);
+  expect(texts(unusedRow("a", { ...installed, state: "waiting" }))[1]).toBe("waits for the restart");
+  expect(texts(engineRow("a", { ...installed, leaves: true }))[1]).toBe("goes at the restart");
+  expect(texts(engineRow("a", { ...installed, next: "0.1.4" }))[1]).toBe("version 0.1.4 after the restart");
   // Its connections are those of its engine, which stand at the package that can be used where there is one.
   const second = unusedRow("second", { ...refused, samples: true, engines: [engineOfRow("kafka", { inUse: false })] });
   expect(rowTexts(enginesAnswer([second]), second, counts)).toEqual(["12 connections", ...cannot]);

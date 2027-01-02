@@ -1,7 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import {
   defaultConnection,
-  savedConnectionNotice,
+  enginesLabel,
+  refusedSavedConnection,
+  refusalVariant,
+  sentenceForAdmin,
   shownConnection,
   unavailableConnectionNotice,
   unavailableSavedQueryNotice,
@@ -13,7 +16,17 @@ import {
   publishedPlantedClientCatalog,
 } from "../../helpers/planted-client-catalog";
 import { unavailableTypeSentence } from "@/lib/db/type-id-sentences";
-import type { EngineRefusal } from "@/lib/catalog/client-catalog";
+import { type EngineRefusal, engineRefusal } from "@/lib/catalog/client-catalog";
+import {
+  AWAY,
+  AWAY_FACT,
+  AWAY_SENTENCE,
+  AWAY_TITLE,
+  SOON,
+  SOON_SENTENCE,
+  SOON_TITLE,
+  withAway,
+} from "../../helpers/engine-away";
 import { IDLE, IDLE_SENTENCE, IDLE_TITLE, withNotInUse } from "../../helpers/engine-not-in-use";
 
 /** The published catalog, the one GET /api/engines answers for the distribution's packages. */
@@ -107,34 +120,34 @@ describe("shownConnection (FND-1)", () => {
   });
 });
 
-describe("savedConnectionNotice (FND-1)", () => {
+describe("refusedSavedConnection (FND-1)", () => {
   test("names a listed saved connection whose type names no provider", () => {
-    expect(savedConnectionNotice(PUBLISHED, [orders, unknown], "u")).toEqual({
-      title: "Connection unavailable",
-      description: `Acme: ${SENTENCE}`,
+    expect(refusedSavedConnection(PUBLISHED, [orders, unknown], "u")).toEqual({
+      connection: unknown,
+      refusal: REFUSAL,
     });
   });
 
   test("answers null for an available saved connection, one that is not listed, and no saved id", () => {
-    expect(savedConnectionNotice(PUBLISHED, [orders, unknown], "pg")).toBeNull();
-    expect(savedConnectionNotice(PUBLISHED, [orders, unknown], "gone")).toBeNull();
-    expect(savedConnectionNotice(PUBLISHED, [orders, unknown], null)).toBeNull();
+    expect(refusedSavedConnection(PUBLISHED, [orders, unknown], "pg")).toBeNull();
+    expect(refusedSavedConnection(PUBLISHED, [orders, unknown], "gone")).toBeNull();
+    expect(refusedSavedConnection(PUBLISHED, [orders, unknown], null)).toBeNull();
   });
 
   test("reading the served catalog: a package engine's connection is available, an unavailable engine's is not", () => {
-    expect(savedConnectionNotice(PLANTED, [served, gone], "s")).toBeNull();
-    expect(savedConnectionNotice(PLANTED, [served, gone], "g")).toEqual({
-      title: "Connection unavailable",
-      description: `Acme Gone: ${GONE_SENTENCE}`,
+    expect(refusedSavedConnection(PLANTED, [served, gone], "s")).toBeNull();
+    expect(refusedSavedConnection(PLANTED, [served, gone], "g")).toMatchObject({
+      connection: gone,
+      refusal: { sentence: GONE_SENTENCE },
     });
     expect(GONE_SENTENCE).toContain(PLANTED_REFUSAL_CODE);
   });
 
-  test("names a saved connection of an engine not in use under a title of its own", () => {
+  test("names a saved connection of an engine not in use", () => {
     const idle = { ...orders, id: "i", name: "Events", type: IDLE.id } as unknown as DatabaseConnection;
-    expect(savedConnectionNotice(withNotInUse(PUBLISHED), [orders, idle], "i")).toEqual({
-      title: IDLE_TITLE,
-      description: `Events: ${IDLE_SENTENCE}`,
+    expect(refusedSavedConnection(withNotInUse(PUBLISHED), [orders, idle], "i")).toEqual({
+      connection: idle,
+      refusal: IDLE_REFUSAL,
     });
   });
 });
@@ -189,5 +202,39 @@ describe("the notices of an engine not in use", () => {
       title: IDLE_TITLE,
       description: `Topics: ${IDLE_SENTENCE}`,
     });
+  });
+});
+
+describe("the notices of an engine whose package is installed and not loaded", () => {
+  const refusals = [AWAY.id, SOON.id].map((id) => engineRefusal(withAway(PUBLISHED), id) as EngineRefusal);
+
+  test("each has its title, its sentence and its sign, and leads an administrator to Admin, Engines", () => {
+    const said = refusals.map((refusal) => [
+      unavailableConnectionNotice({ name: "Events" }, refusal),
+      unavailableSavedQueryNotice({ name: "Topics" }, refusal).title,
+      refusalVariant(refusal),
+      sentenceForAdmin(refusal),
+      enginesLabel(refusal),
+    ]);
+    expect(said).toEqual([
+      [{ title: AWAY_TITLE, description: `Events: ${AWAY_SENTENCE}` }, AWAY_TITLE, "destructive", AWAY_FACT, "See why"],
+      [
+        { title: SOON_TITLE, description: `Events: ${SOON_SENTENCE}` },
+        SOON_TITLE,
+        "default",
+        SOON_SENTENCE,
+        "Open Engines",
+      ],
+    ]);
+  });
+
+  test("any other refusal has the sign of an error, its own sentence for an administrator, and leads nowhere", () => {
+    for (const refusal of [REFUSAL, IDLE_REFUSAL]) {
+      expect([refusalVariant(refusal), sentenceForAdmin(refusal), enginesLabel(refusal)]).toEqual([
+        "destructive",
+        refusal.sentence,
+        null,
+      ]);
+    }
   });
 });

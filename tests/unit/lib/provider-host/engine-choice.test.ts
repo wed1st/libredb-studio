@@ -12,6 +12,7 @@ import {
   inUse,
   type PackageOnServer,
   recordEngineChoice,
+  wantsPackage,
 } from "@/lib/provider-host/engine-choice";
 import type { NewestSet } from "@/lib/provider-install/stored-set";
 import type { EngineEntry } from "@/lib/provider-install/set";
@@ -50,6 +51,30 @@ describe("decideEngines", () => {
       unknown: ["nosuch", "AcmeOne"],
     });
     expect(decided({ listed: [] })).toEqual({ source: "variable", types: [], unknown: [] });
+  });
+
+  test("a package an install left out is wanted or not, and neither unknown, nor absent, nor in use", () => {
+    const server = [...SERVER, { ...operators("@own/gone", "acmegone"), missing: true as const }];
+    const listed = decided({ listed: ["acmeone", "acmegone", "nosuch"] }, server);
+    expect(listed).toEqual({
+      source: "variable",
+      types: ["acmeone"],
+      unknown: ["nosuch"],
+      missing: ["@own/gone"],
+      notLoaded: ["acmegone"],
+    });
+    expect(decided({ listed: ["acmeone"] }, server)).toEqual({ source: "variable", types: ["acmeone"], unknown: [] });
+    for (const choice of [[entry("@own/gone", true)], []]) {
+      const chosen = decided({ newest: read(choice) }, server);
+      expect(chosen).toMatchObject({ types: ["acmetwo"], absent: [], missing: ["@own/gone"] });
+      expect(wantsPackage(chosen, { name: "@own/gone", engines: ["acmegone"] })).toBe(true);
+    }
+    const left = decided({ newest: read([entry("@own/gone", false)]) }, server);
+    expect("missing" in left).toBe(false);
+    expect(wantsPackage(left, { name: "@own/gone", engines: ["acmegone"] })).toBe(false);
+    // One that is there and was refused is wanted where its engine is in use, and every one where nobody narrowed.
+    expect(wantsPackage(left, { name: "@own/two", engines: ["acmetwo"] })).toBe(true);
+    expect(wantsPackage({ source: "none" }, { name: "@own/gone", engines: [] })).toBe(true);
   });
 
   test("the first source that applies decides: the list, governance, browser storage, then what the store held", () => {

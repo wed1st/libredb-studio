@@ -442,6 +442,10 @@ describe("control 0.3: routes that reach a provider require a session", () => {
     "@/lib/api/rate-limit": "the in-process token buckets",
     "@/lib/api/request-scheme":
       "reads the request's scheme and host for a display-only plain-HTTP warning; opens nothing",
+    "@/lib/provider-host/not-loaded":
+      "the installed provider packages this process did not load, as its boot recorded them; reads memory and opens nothing",
+    "@/lib/provider-install/install-outcome":
+      "how this process's start installed the provider set, as its boot recorded it; reads memory and opens nothing",
     "@/lib/api/session-ended":
       "the session-required 401 body and the return-path check for sign-in; data and string checks only",
     "@/lib/api/json-object-body": "reads a request body as one JSON object; parsing only, opens nothing",

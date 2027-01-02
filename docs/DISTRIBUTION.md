@@ -653,6 +653,7 @@ In a checkout, `bun dev` and `bun start` stage the directory under `node_modules
 In provider install store mode the server installs the stored provider set at boot by running Studio's installer module as a child ([PROVIDER_HOST.md](PROVIDER_HOST.md#installing-from-the-admin-screen)), and `LIBREDB_PROVIDER_INSTALLER` names that module.
 It is Studio's own, set by a launcher, and not an operator setting.
 The images set it to `/usr/local/lib/libredb-studio/providers-install.mjs`, `bin/studio.js` to its package's `dist/providers-install.mjs`, and `scripts/next-with-seed-assets.mjs` to the checkout's, which `node scripts/build-install-module.mjs` writes.
+The module holds the provider catalog the release was built with, so the provider screen lists packages and a start judges kept ones where npm cannot be reached.
 The installer runs `providers-admit.mjs` beside it as its admission, and store mode refuses to start without it.
 The two launchers refuse a value set where they start, by one sentence, with exit code 1.
 The desktop, Windows and Linux packages carry no installer, so store mode does not start there.

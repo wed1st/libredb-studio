@@ -21,7 +21,7 @@ describe("PendingPlan", () => {
     const status = getByRole("status");
     expect(status.getAttribute("aria-live")).toBe("polite");
     const announced =
-      "Trying @libredb/provider-redis@0.1.4 in the installer. A trial takes about 4 to 8 seconds for ten packages and up to 33 seconds for 38; when the catalog is read first, the server waits up to four minutes.";
+      "Trying @libredb/provider-redis@0.1.4 in the installer. A trial takes about 4 to 8 seconds for ten packages and up to 33 seconds for 38; when the catalog is read first, the server waits up to three minutes.";
     expect(status.textContent).toBe(announced);
     const elapsed = getByTestId("provider-plan-elapsed");
     expect(status.contains(elapsed)).toBe(false);

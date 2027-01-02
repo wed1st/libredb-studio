@@ -32,6 +32,7 @@ import {
   servedEngines,
 } from "@/lib/db/server-catalog";
 import { type AdmittedForCatalog, composeServerCatalog } from "@/lib/db/server-catalog-compose";
+import { forgetWaitingEngines, recordWaitingEngines } from "@/lib/provider-host/waiting-engines";
 import { grammarSha256 } from "@/lib/db/grammar-digest";
 import { MARKER, stringsOf } from "../helpers/client-facts-census";
 import { AGENT_PACKAGE_ENGINES, agentPackageCatalog } from "../helpers/agent-package-catalog";
@@ -116,6 +117,7 @@ beforeEach(() => {
 
 afterEach(() => {
   forgetServerCatalog();
+  forgetWaitingEngines();
 });
 
 /** A GET of the catalog, with `ifNoneMatch` as its If-None-Match header when given. */
@@ -307,6 +309,53 @@ describe("GET /api/engines", () => {
     }
     expect(text.includes(refused.name)).toBe(false);
     expect(text.includes(refused.version)).toBe(false);
+  });
+
+  test("an engine of a package that is not loaded, or that opens at the next start, comes with its name and no reason", async () => {
+    const { catalog: served, admitted } = plantedCatalog(false);
+    const away = { id: "acmecataway", name: "Acme Away", products: ["Acme Near"] };
+    const catalog = composeServerCatalog(
+      admitted,
+      [{ name: "acme-cat-gone", version: markedVersion(2), engines: ["acmecatgone"], code: "PROVIDER_LOAD_FAILED" }],
+      parseGrantRegister([], []),
+      [],
+      undefined,
+      [{ name: "acme-cat-away", engines: [away] }],
+    );
+    installServerCatalog(catalog);
+    const first = await get();
+    const notLoaded = { ...away, codes: ["not-loaded"], why: "not-loaded" };
+    const refused = { id: "acmecatgone", codes: ["PROVIDER_LOAD_FAILED"] };
+    const { catalog: body, text } = await catalogOf(first);
+    expect(body.unavailable).toEqual(expect.arrayContaining([refused, notLoaded]));
+    expect(body.unavailable).toHaveLength(2);
+    expect(text).not.toContain("acme-cat-away");
+
+    // An apply adds one that waits, and a version that replaces the package that is not loaded makes that one wait; an
+    // engine this server serves and one whose package it refused stay what they are.
+    const waits = { id: "acmecatsoon", name: "Acme Soon", products: [] };
+    const servedEngine = [...served.engines.keys()][0];
+    recordWaitingEngines("d1", [
+      waits,
+      away,
+      { id: servedEngine, name: "x", products: [] },
+      { id: "acmecatgone", name: "x", products: [] },
+    ]);
+    const second = await get(first.headers.get("ETag") ?? "");
+    expect(second.status).toBe(200);
+    expect(second.headers.get("ETag")).not.toBe(first.headers.get("ETag"));
+    const waiting = (await catalogOf(second)).catalog;
+    const marked = { codes: ["waits"], why: "waits" };
+    expect(waiting.unavailable).toHaveLength(3);
+    expect(waiting.unavailable).toEqual(
+      expect.arrayContaining([refused, { ...away, ...marked }, { ...waits, ...marked }]),
+    );
+    expect(waiting.engines).toEqual(body.engines);
+
+    // The same list is composed once, and without one the first text comes back under its own tag.
+    recordWaitingEngines("d2", []);
+    const third = await get(first.headers.get("ETag") ?? "");
+    expect([third.status, third.headers.get("ETag")]).toEqual([304, first.headers.get("ETag")]);
   });
 
   test("a matching If-None-Match answers 304", async () => {

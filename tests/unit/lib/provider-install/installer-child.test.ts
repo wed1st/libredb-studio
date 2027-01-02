@@ -15,6 +15,7 @@ import {
   type InstallerChildRun,
   installerEnvironment,
   killInstaller,
+  killLeftBehind,
   runInstallerChild,
 } from "@/lib/provider-install/installer-child";
 import { logger } from "@/lib/logger";
@@ -26,6 +27,8 @@ const FIXTURES = path.resolve(import.meta.dir, "..", "..", "..", "fixtures", "pr
 const STUB = path.join(FIXTURES, "stub-installer.mjs");
 const RUNNER = path.join(FIXTURES, "run-installer-child.ts");
 const scratch = scratchDirectory("libredb-installer-child-");
+/** The report file of a run that writes none. */
+const NO_REPORT = path.join(scratch, "no-report.json");
 
 afterAll(() => {
   removeScratch(scratch);
@@ -90,7 +93,7 @@ describe("whether a process still runs", () => {
     async () => {
       const pidFile = path.join(scratch, "unread-grandchild.pid");
       const pending = runInstallerChild(
-        { installer: STUB, command: "install", args: ["hang", pidFile], env: {} },
+        { installer: STUB, command: "install", args: ["hang", pidFile], report: NO_REPORT, env: {} },
         { deadlineMs: 30_000 },
       );
       try {
@@ -116,8 +119,8 @@ describe("whether a process still runs", () => {
 });
 
 describe("the limits", () => {
-  test("are the measured ones: a 256 MiB heap, a 120 s deadline and 256 KiB of each stream kept", () => {
-    expect([INSTALLER_HEAP_MIB, INSTALLER_DEADLINE_MS, INSTALLER_OUTPUT_CAP]).toEqual([256, 120_000, 256 * 1024]);
+  test("are the measured ones: a 256 MiB heap, a 150 s deadline and 256 KiB of each stream kept", () => {
+    expect([INSTALLER_HEAP_MIB, INSTALLER_DEADLINE_MS, INSTALLER_OUTPUT_CAP]).toEqual([256, 150_000, 256 * 1024]);
   });
 });
 
@@ -191,7 +194,7 @@ describe("the installer's environment", () => {
 });
 
 describe("a run", () => {
-  test("runs `<runtime> --max-old-space-size=256 <module> install <arguments>` with exactly the environment given, and answers its exit code and output", async () => {
+  test("runs `<runtime> --max-old-space-size=256 <module> install <arguments> --report <file>` with exactly the environment given, and answers its exit code and output", async () => {
     process.env.LIBREDB_INSTALLER_CHILD_TEST_MARKER = "the server's";
     let run: InstallerChildRun;
     try {
@@ -199,6 +202,7 @@ describe("a run", () => {
         installer: STUB,
         command: "install",
         args: ["echo", "3"],
+        report: NO_REPORT,
         env: { ONLY: "this" },
       });
     } finally {
@@ -206,7 +210,7 @@ describe("a run", () => {
     }
     expect([run.code, run.signal, run.timedOut, run.cancelled]).toEqual([3, null, false, false]);
     const echoed = JSON.parse(run.stdout) as { argv: string[]; env: Record<string, string>; execArgv: string[] };
-    expect(echoed.argv).toEqual(["install", "echo", "3"]);
+    expect(echoed.argv).toEqual(["install", "echo", "3", "--report", NO_REPORT]);
     expect(echoed.env.ONLY).toBe("this");
     // None of the server's own environment, which this marker stands for; a runtime may add variables of its own, as
     // bun's spawn adds PATH on Windows.
@@ -216,9 +220,21 @@ describe("a run", () => {
   });
 
   test("runs the catalog command as `<module> catalog <arguments>`", async () => {
-    const run = await runInstallerChild({ installer: STUB, command: "catalog", args: ["echo", "0"], env: {} });
+    const run = await runInstallerChild({
+      installer: STUB,
+      command: "catalog",
+      args: ["echo", "0"],
+      report: NO_REPORT,
+      env: {},
+    });
     expect(run.code).toBe(0);
-    expect((JSON.parse(run.stdout) as { argv: string[] }).argv).toEqual(["catalog", "echo", "0"]);
+    expect((JSON.parse(run.stdout) as { argv: string[] }).argv).toEqual([
+      "catalog",
+      "echo",
+      "0",
+      "--report",
+      NO_REPORT,
+    ]);
   });
 
   test("keeps only the last 256 KiB of a stream", async () => {
@@ -226,6 +242,7 @@ describe("a run", () => {
       installer: STUB,
       command: "install",
       args: ["flood", String(1024 * 1024)],
+      report: NO_REPORT,
       env: {},
     });
     expect(run.code).toBe(0);
@@ -239,7 +256,7 @@ describe("a run", () => {
     try {
       const started = Date.now();
       const run = await runInstallerChild(
-        { installer: STUB, command: "install", args: ["hang", pidFile], env: {} },
+        { installer: STUB, command: "install", args: ["hang", pidFile], report: NO_REPORT, env: {} },
         { deadlineMs: 1000 },
       );
       expect(Date.now() - started).toBeLessThan(4000);
@@ -252,6 +269,88 @@ describe("a run", () => {
       await endHang(pidFile);
     }
   });
+
+  // Windows has no process group, so what an installer leaves behind there is not known.
+  test.skipIf(process.platform === "win32")(
+    "a process a run left behind in its group ends with the run, which keeps its exit code",
+    async () => {
+      const pidFile = path.join(scratch, "left-grandchild.pid");
+      try {
+        const run = await runInstallerChild(
+          { installer: STUB, command: "install", args: ["leave", pidFile], report: NO_REPORT, env: {} },
+          { deadlineMs: 30_000 },
+        );
+        expect([run.code, run.signal, run.timedOut, run.cancelled]).toEqual([0, null, false, false]);
+        const grandchild = Number(fs.readFileSync(pidFile, "utf8"));
+        const deadline = Date.now() + 2000;
+        while (running(grandchild) && Date.now() < deadline) await Bun.sleep(20);
+        expect(running(grandchild)).toBe(false);
+      } finally {
+        await endHang(pidFile);
+      }
+    },
+  );
+
+  test("a run whose whole report stands is over, though its process goes on, and the process is killed", async () => {
+    const report = path.join(scratch, "reported.json");
+    const started = Date.now();
+    const run = await runInstallerChild(
+      { installer: STUB, command: "install", args: ["report", "60000"], report, env: {} },
+      { deadlineMs: 10_000 },
+    );
+    expect(Date.now() - started).toBeLessThan(4000);
+    expect([run.code, run.signal, run.timedOut, run.cancelled]).toEqual([null, "SIGKILL", false, false]);
+    expect(run.stdout).toBe("stub: reported\n");
+    expect(fs.readFileSync(report, "utf8")).toBe("{}\n");
+  });
+
+  test("a run that ends by itself after its report keeps its exit code, and nothing is killed once it is answered", async () => {
+    const report = path.join(scratch, "ended.json");
+    const killed: number[] = [];
+    const run = await runInstallerChild(
+      { installer: STUB, command: "install", args: ["report", "0"], report, env: {} },
+      { platform: "linux", killProcess: (pid) => void killed.push(pid) },
+    );
+    expect([run.code, run.signal, run.stdout]).toEqual([7, null, "stub: reported\n"]);
+    // What it left in its group was killed as it ended. Two looks later the group's id can be another's.
+    expect(killed).toHaveLength(1);
+    await Bun.sleep(250);
+    expect(killed).toHaveLength(1);
+  });
+
+  // On Windows the child is killed by its own handle, which no case here can see.
+  test.skipIf(process.platform === "win32")(
+    "a report that stands is looked at once more before the process is killed, which may end by itself until then",
+    async () => {
+      const file = path.join(scratch, "twice.json");
+      const order: string[] = [];
+      const run = await runInstallerChild(
+        {
+          installer: STUB,
+          command: "install",
+          args: ["report", "60000"],
+          env: {},
+          // Read at each look: the first one that finds the report leaves the event loop a turn, the next one kills.
+          get report() {
+            if (order.length === 0 && fs.existsSync(file)) {
+              order.push("seen");
+              setTimeout(() => order.push("a turn later"), 0);
+            }
+            return file;
+          },
+        },
+        {
+          deadlineMs: 10_000,
+          killProcess: (pid, signal) => {
+            order.push("killed");
+            process.kill(pid, signal);
+          },
+        },
+      );
+      expect(order).toEqual(["seen", "a turn later", "killed"]);
+      expect([run.signal, run.timedOut]).toEqual(["SIGKILL", false]);
+    },
+  );
 
   test("an installer that exits while a descendant in a group of its own holds its output is answered as timed out at the deadline, and the gone group is no error", () => {
     // In a process of its own under a timeout: before the fix the deadline's group kill threw ESRCH from the timer.
@@ -275,7 +374,14 @@ describe("a run", () => {
     try {
       const cancel = new AbortController();
       const pending = runInstallerChild(
-        { installer: STUB, command: "install", args: ["hang", pidFile], env: {}, signal: cancel.signal },
+        {
+          installer: STUB,
+          command: "install",
+          args: ["hang", pidFile],
+          report: NO_REPORT,
+          env: {},
+          signal: cancel.signal,
+        },
         { deadlineMs: 30_000 },
       );
       const until = Date.now() + 5000;
@@ -296,22 +402,30 @@ describe("a run", () => {
 
   test("a signal that aborts once the run has ended signals nothing, and a run with no signal is never cancelled", async () => {
     const cancel = new AbortController();
-    const killProcess = mock(() => {});
+    const killProcess = mock((_pid: number, _signal: NodeJS.Signals) => {});
     const run = await runInstallerChild(
-      { installer: STUB, command: "install", args: ["echo", "0"], env: {}, signal: cancel.signal },
+      { installer: STUB, command: "install", args: ["echo", "0"], report: NO_REPORT, env: {}, signal: cancel.signal },
       { platform: "linux", killProcess },
     );
+    // What was left of the group when the installer ended, and nothing after it.
+    expect(killProcess.mock.calls.map(([, signal]) => signal)).toEqual(["SIGKILL"]);
     cancel.abort();
     expect([run.code, run.cancelled]).toEqual([0, false]);
-    expect(killProcess).not.toHaveBeenCalled();
-    const unsignalled = await runInstallerChild({ installer: STUB, command: "install", args: ["echo", "0"], env: {} });
+    expect(killProcess).toHaveBeenCalledTimes(1);
+    const unsignalled = await runInstallerChild({
+      installer: STUB,
+      command: "install",
+      args: ["echo", "0"],
+      report: NO_REPORT,
+      env: {},
+    });
     expect(unsignalled.cancelled).toBe(false);
   });
 
   test("a runtime that cannot be started is raised", async () => {
     await expect(
       runInstallerChild(
-        { installer: STUB, command: "install", args: ["echo", "0"], env: {} },
+        { installer: STUB, command: "install", args: ["echo", "0"], report: NO_REPORT, env: {} },
         { runtime: path.join(scratch, "no-such-runtime") },
       ),
     ).rejects.toThrow("ENOENT");
@@ -331,7 +445,7 @@ describe("the server's shutdown", () => {
     const pidFile = path.join(scratch, "shutdown-grandchild.pid");
     try {
       const pending = runInstallerChild(
-        { installer: STUB, command: "install", args: ["hang", pidFile], env: {} },
+        { installer: STUB, command: "install", args: ["hang", pidFile], report: NO_REPORT, env: {} },
         { deadlineMs: 30_000 },
       );
       const until = Date.now() + 5000;
@@ -355,7 +469,7 @@ describe("the server's shutdown", () => {
     const pending = pidFiles.map((pidFile) =>
       // A deadline of 3 s, so a run the shutdown missed ends at it, answered as timed out, inside the test's time.
       runInstallerChild(
-        { installer: STUB, command: "install", args: ["hang", pidFile], env: {} },
+        { installer: STUB, command: "install", args: ["hang", pidFile], report: NO_REPORT, env: {} },
         { deadlineMs: 3000 },
       ),
     );
@@ -381,7 +495,7 @@ describe("the server's shutdown", () => {
     const pidFiles = ["copy-a", "copy-b"].map((name) => path.join(scratch, `${name}-grandchild.pid`));
     const pending = copies.map(({ runInstallerChild: run }, index) =>
       run(
-        { installer: STUB, command: "install", args: ["hang", pidFiles[index] as string], env: {} },
+        { installer: STUB, command: "install", args: ["hang", pidFiles[index] as string], report: NO_REPORT, env: {} },
         { deadlineMs: 3000 },
       ),
     );
@@ -400,7 +514,7 @@ describe("the server's shutdown", () => {
   });
 
   test("signals nothing once the run has ended, so a reused process group id is never killed", async () => {
-    await runInstallerChild({ installer: STUB, command: "install", args: ["echo", "0"], env: {} });
+    await runInstallerChild({ installer: STUB, command: "install", args: ["echo", "0"], report: NO_REPORT, env: {} });
     const kill = spyOn(process, "kill");
     try {
       expect(await runShutdownHooks()).toEqual({ cut: [], failed: [] });
@@ -418,7 +532,7 @@ describe("the server's shutdown", () => {
     try {
       // A child that ends by itself, so the refused kill leaves nothing running.
       const run = runInstallerChild(
-        { installer: STUB, command: "install", args: ["wait", "1500"], env: {} },
+        { installer: STUB, command: "install", args: ["wait", "1500"], report: NO_REPORT, env: {} },
         { deadlineMs: 30_000, platform: "linux", killProcess },
       );
       await Bun.sleep(300);
@@ -432,6 +546,22 @@ describe("the server's shutdown", () => {
     } finally {
       error.mockRestore();
     }
+  });
+});
+
+describe("killing what an installer left, per platform", () => {
+  const refusing = (code: string) => () => {
+    throw Object.assign(new Error(`kill ${code}`), { code });
+  };
+
+  test("its process group is killed on POSIX and nothing on Windows, and a group with no live member is no error", () => {
+    const killProcess = mock((_pid: number, _signal: NodeJS.Signals) => {});
+    killLeftBehind(4321, "linux", killProcess);
+    expect(killProcess.mock.calls).toEqual([[-4321, "SIGKILL"]]);
+    killLeftBehind(4321, "win32", killProcess);
+    expect(killProcess).toHaveBeenCalledTimes(1);
+    for (const code of ["ESRCH", "EPERM"]) killLeftBehind(4321, "darwin", refusing(code));
+    expect(() => killLeftBehind(4321, "linux", refusing("EINVAL"))).toThrow("kill EINVAL");
   });
 });
 

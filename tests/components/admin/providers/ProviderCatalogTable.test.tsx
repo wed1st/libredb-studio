@@ -88,7 +88,8 @@ describe("ProviderCatalogTable", () => {
         onRefresh={noop}
       />,
     );
-    expect(container.textContent).toContain("Catalog 1.3.1, sequence 15, read at");
+    expect(container.textContent).toContain("Provider catalog of 10 December 2026.");
+    expect(container.textContent).not.toContain("1.3.1");
     const rows = getAllByTestId("provider-catalog-row");
     expect(rows.map((row) => row.querySelector("td")?.textContent)).toEqual([
       "@libredb/provider-kafka",
@@ -114,6 +115,97 @@ describe("ProviderCatalogTable", () => {
         .getAllByRole("cell")
         .map((cell) => cell.textContent),
     ).toContain("Yes");
+  });
+
+  describe("what it says of the catalog", () => {
+    const PROBLEM: NonNullable<ReturnType<typeof catalogAnswer>["catalog"]["problem"]> = {
+      registry: "registry.npmjs.org",
+      kind: "no-answer",
+      answer: null,
+      sentence: "the connection was reset",
+    };
+    const OLD = "It is older than 30 days, so it may not know newer versions and withdrawals.";
+    const NO_ANSWER = "registry.npmjs.org did not answer. Installing needs it.";
+
+    /** The sentences above the table, and the title of the first. */
+    function said(catalog: Partial<ReturnType<typeof catalogAnswer>["catalog"]>) {
+      const { getByTestId } = render(
+        <ProviderCatalogTable
+          bundledVersions={{}}
+          bundledInSet={[]}
+          state={{ kind: "ready", answer: catalogAnswer([catalogRow()], [], catalog) }}
+          busy={false}
+          onPlan={noop}
+          onRefresh={noop}
+        />,
+      );
+      const lines = [...getByTestId("provider-catalog-facts").children];
+      const answer = {
+        lines: lines.map((line) => line.textContent),
+        titles: lines.map((line) => (line as HTMLElement).title),
+      };
+      cleanup();
+      return answer;
+    }
+
+    test("its day, with the version and the sequence as the title, or its version where it states no day", () => {
+      expect(said({})).toEqual({
+        lines: ["Provider catalog of 10 December 2026."],
+        titles: ["Version 1.3.1, sequence 15"],
+      });
+      expect(said({ date: null }).lines).toEqual(["Provider catalog 1.3.1."]);
+    });
+
+    test("that it is old, that the registry did not answer, and that it came with Studio, each only when it is so", () => {
+      expect(said({ isOld: true }).lines).toEqual(["Provider catalog of 10 December 2026.", OLD]);
+      const kept = said({ from: "kept", problem: PROBLEM });
+      expect(kept.lines).toEqual([NO_ANSWER, "Provider catalog of 10 December 2026."]);
+      expect(kept.titles[0]).toBe("the connection was reset");
+      const failed = { ...PROBLEM, kind: "answered", answer: "HTTP 500" } as const;
+      expect(said({ from: "kept", problem: failed }).lines[0]).toBe(
+        "registry.npmjs.org did not give its catalog (HTTP 500). Installing needs it.",
+      );
+      expect(said({ from: "studio", problem: PROBLEM, isOld: true }).lines).toEqual([
+        NO_ANSWER,
+        "This is the provider catalog that came with Studio, of 10 December 2026.",
+        OLD,
+      ]);
+      expect(said({ from: "studio" }).lines).toEqual(["Provider catalog of 10 December 2026."]);
+      expect(said({ from: "studio", problem: PROBLEM, date: null }).lines).toEqual([
+        NO_ANSWER,
+        "This is the provider catalog that came with Studio.",
+      ]);
+    });
+  });
+
+  test("offers the newest version that fits this Studio and says which newer one needs a newer Studio", () => {
+    const onPlan = mock(() => {});
+    const name = "@libredb/provider-redis";
+    const sentence = "0.2.10 needs LibreDB Studio 99.0.0 or newer. This is 2.10.0.";
+    const needs = { rule: "install-needs-newer-studio", sentence };
+    const answer = catalogAnswer([
+      catalogRow({ version: "0.2.10", installable: false, reasons: [needs], needs: { studio: "99.0.0" } }),
+      catalogRow({ version: "0.2.9" }),
+    ]);
+    const { getByRole, getAllByText, queryByRole } = render(
+      <ProviderCatalogTable
+        bundledVersions={{}}
+        bundledInSet={[]}
+        state={{ kind: "ready", answer }}
+        busy={false}
+        onPlan={onPlan}
+        onRefresh={noop}
+      />,
+    );
+    expect(getByRole("combobox").textContent).toBe("0.2.9");
+    expect(getAllByText(sentence)).toHaveLength(1);
+    fireEvent.click(getByRole("button", { name: `Install ${name} 0.2.9` }));
+    expect(onPlan).toHaveBeenCalledWith({ action: "install", name, version: "0.2.9" }, `${name}@0.2.9`);
+    // The newer one says it itself once it is picked, so the sentence stands there once.
+    fireEvent.keyDown(getByRole("combobox"), { key: "ArrowDown" });
+    fireEvent.keyDown(getByRole("option", { name: "0.2.10" }), { key: "Enter" });
+    expect(getAllByText(sentence)).toHaveLength(1);
+    expect(queryByRole("button", { name: /^Install / })).toBeNull();
   });
 
   test("a package the set holds offers Remove and a change to another version", () => {

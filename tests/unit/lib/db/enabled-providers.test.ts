@@ -420,6 +420,19 @@ describe("a recorded choice, the server's reading of the variable made once at i
     );
   });
 
+  test("a list whose engine was not loaded is refused by that, never as a list of none", () => {
+    recordEngineChoice({
+      source: "variable",
+      types: [],
+      unknown: ["nosuch"],
+      missing: ["@acme/one"],
+      notLoaded: ["one", "two"],
+    });
+    expect(() => enabledProviderTypes()).toThrow(
+      'LIBREDB_ENABLED_PROVIDERS names "one", and its provider package was not loaded when Studio started, so no connection can be opened. An administrator finds the reason under Admin, Engines.',
+    );
+  });
+
   test("a choice that narrows nothing enables every engine, and the variable is not read again", () => {
     process.env.LIBREDB_ENABLED_PROVIDERS = "postgres";
     recordEngineChoice({ source: "none" });
@@ -440,6 +453,10 @@ describe("a recorded choice, the server's reading of the variable made once at i
       "No engine of the saved choice is on this server, so no connection can be opened. An administrator chooses the engines under Admin, Engines.",
     );
     expect(readEnabledProviders()).toMatchObject({ kind: "refused", error: { code: "CONFIG_ERROR" } });
+    recordEngineChoice({ ...STORED, types: [], absent: ["@acme/provider-gone"], missing: ["@acme/provider-lost"] });
+    expect(() => enabledProviderTypes()).toThrow(
+      "No engine of the saved choice was loaded when Studio started, so no connection can be opened. An administrator finds the reason under Admin, Engines.",
+    );
   });
 
   test.each([

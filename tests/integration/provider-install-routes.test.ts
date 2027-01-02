@@ -6,7 +6,7 @@
  * read by the SDK's validator. Only getSession is replaced. The real installer is exercised against the registry by
  * the kind run on main only.
  *
- * Needs `bun run bundled:install`, as tests/integration/provider-install-boot.test.ts does.
+ * Needs `bun run bundled:install`, as tests/integration/providers-admit-bundled.test.ts does.
  */
 import { afterAll, beforeAll, describe, expect, mock, spyOn, test } from "bun:test";
 import { randomUUID } from "node:crypto";
@@ -50,7 +50,7 @@ beforeAll(() => {
   process.env.ADMIN_PASSWORD = randomUUID();
   process.env.LIBREDB_DATA_PERSISTENCE = "persistent";
   bootstrapAuth();
-  fs.mkdirSync(path.join(install, os.hostname()), { recursive: true });
+  fs.mkdirSync(install);
   recordProviderInstallConfig({ directory: install, grantsFile: null, installer: STUB, bundledDirectory: scratch });
   recordProviderPackageStates([]);
 });
@@ -102,7 +102,9 @@ describe("the install screen over a real SQLite store and real installer childre
         "single-replica",
         "unshared-store",
       ]);
-      expect(fs.readdirSync(path.join(install, os.hostname()))).toEqual([]);
+      // The directory of this process, empty once the trial has ended.
+      const entries = fs.readdirSync(path.join(install, os.hostname()), { recursive: true });
+      expect(entries).toEqual([expect.stringMatching(/^[0-9a-f]{16}$/)]);
       const stale = await (
         await plan(post("/api/admin/providers/plans", { action: "install", name: PROMETHEUS, version }))
       ).json();
@@ -115,7 +117,11 @@ describe("the install screen over a real SQLite store and real installer childre
 
       const store = (await getStorageProvider())!;
       const expired = { ...(await store.readProviderPlan(stale.plan.id))!, id: "e".repeat(32) };
-      await store.writeProviderPlan({ ...expired, expiresAt: "2026-01-01T00:00:00.000Z" }, "2026-01-01T00:00:00.000Z");
+      await store.writeProviderPlan(
+        { ...expired, expiresAt: "2026-01-01T00:00:00.000Z" },
+        "2026-01-01T00:00:00.000Z",
+        [],
+      );
       const late = await applied(expired.id);
       expect([late.status, (await late.json()).reason]).toEqual([410, "plan-expired"]);
 

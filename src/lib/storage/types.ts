@@ -634,6 +634,30 @@ export interface ProviderPlanApply {
   now: string;
 }
 
+/** What names a provider package of one version. */
+export interface PackageKey {
+  readonly name: string;
+  readonly version: string;
+}
+
+/**
+ * One row of `provider_packages`: an installed provider package as its publisher released it, or the provider catalog,
+ * of which a store keeps one. Nothing in it is believed: the installer proves each row again at every start.
+ */
+export interface KeptPackage {
+  name: string;
+  version: string;
+  /** The archive's sha512, the value a set pins. */
+  integrity: string;
+  /** The archive in Base64. */
+  archive: string;
+  /** Of the catalog the attestations document that proves it, JSON text; null of a package. */
+  proof: string | null;
+  /** The engines its manifest declares, JSON text (src/lib/provider-install/kept-engines.ts); `[]` of the catalog. */
+  engines: string;
+  keptAt: string;
+}
+
 /** One row of `provider_replicas`: what one server process runs, as it last reported. */
 export interface StoredReplica {
   /** The host name the process runs on. */
@@ -696,17 +720,25 @@ export interface ProviderSetStore {
   /** One version with its document, or null. */
   readProviderSetVersion(version: number): Promise<ProviderSetVersion | null>;
   /**
-   * In one transaction: delete the plans whose expiry is before `purgeExpiredBefore`, then insert `plan`. An id the
-   * store already holds fails the insert, and nothing is written.
+   * In one transaction: delete the plans whose expiry is before `purgeExpiredBefore`, insert `plan`, keep `kept`, the
+   * packages its trial passed, and with them `unproven`, as `keepPackages` does, and delete every kept package that is no
+   * longer needed (`packagesNeeded`, ./kept-packages.ts), the plan's own time deciding which plans can still be applied.
+   * An id the store already holds fails the insert, and nothing is written.
    */
-  writeProviderPlan(plan: StoredProviderPlan, purgeExpiredBefore: string): Promise<void>;
+  writeProviderPlan(
+    plan: StoredProviderPlan,
+    purgeExpiredBefore: string,
+    kept: readonly KeptPackage[],
+    unproven?: string,
+  ): Promise<void>;
   /** One plan as stored, expired or not, or null. */
   readProviderPlan(id: string): Promise<StoredProviderPlan | null>;
   /**
    * The compare and set, in one transaction holding the plan row and then the versions table: no plan is
    * `ProviderSetConflict("plan-missing")`, an expiry at or before `now` is `"plan-expired"`, and a highest version
    * other than the plan's base is `"base-moved"`; otherwise the version above the base is inserted with the plan's
-   * document, digest, action and subject, the applier as author and `now` as its time, and the plan is deleted.
+   * document, digest, action and subject, the applier as author and `now` as its time, the plan is deleted, and with it
+   * every kept package that is no longer needed.
    */
   applyProviderPlan(apply: ProviderPlanApply): Promise<ProviderSetVersion>;
   /**
@@ -715,6 +747,15 @@ export interface ProviderSetStore {
    * inserted. Of two saves at once from one version the second reads what the first wrote.
    */
   saveProviderSet(save: ProviderSetSave): Promise<ProviderSetVersion>;
+  /** The kept packages among `wanted`, by name and version, and the kept catalog, in no order. */
+  readKeptPackages(wanted: readonly PackageKey[]): Promise<KeptPackage[]>;
+  /**
+   * Keeps `rows` in one transaction. A row the store holds under that name and version stays as it is when it is the
+   * same but for its time, and is replaced when it differs in anything else. Of the catalog there is one row, which
+   * only a newer one replaces (`replacesCatalog`, ./kept-packages.ts); `unproven` is the version of a held catalog the
+   * installer could not prove, which any replaces. It deletes no package.
+   */
+  keepPackages(rows: readonly KeptPackage[], unproven?: string): Promise<void>;
   /** The newest `limit` rows with their documents, newest first, each read by itself. */
   readProviderSetHistory(limit: number): Promise<ProviderSetHistoryRow[]>;
   /** Insert the replica's row, or replace every column of it. */

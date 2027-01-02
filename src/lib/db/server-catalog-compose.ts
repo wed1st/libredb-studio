@@ -50,7 +50,7 @@
  * fails MCP's composition by name (`declaredMcpFacets` in src/lib/agent/languages/declared-mcp.ts), the host defect it
  * always was.
  *
- * `composeServerCatalog(admitted, refused, register, unloaded, inUse)` composes one record per admitted engine in use
+ * `composeServerCatalog(admitted, refused, register, unloaded, inUse, notLoaded)` composes one record per admitted engine in use
  * (`EngineRecord` in ./server-catalog): it projects the admitted declarations with the same projections Studio's
  * generator projects its own declarations with (./engine-catalog/projection), composes each engine's field rules
  * (`packageFieldRules` in ./connection-form), grants each engine's claims through Studio's grant reader
@@ -94,7 +94,9 @@
  * (`READ_QUERY_FORMS_NOT_SERVED`). The
  * boot hands it the register its admission answers, Studio's register `STUDIO_GRANT_REGISTER` with each operator
  * package's lock grants and each bundled package's manifest grants as its package rows; a test may hand it a register of its own. It maps each engine a
- * refused package's lock entry names to the codes it was refused with. An engine of an admitted package for which
+ * refused package's lock entry names to the codes it was refused with, and each engine of `notLoaded`, the installed
+ * packages that are not loaded, to its name and products: one an admitted or a shipped package has too stays that
+ * package's. An engine of an admitted package for which
  * `inUse` answers false gets no record: the catalog keeps how its connection fields are stored
  * (`fieldClassesWithoutRecord`) and what its manifest states that a surface names it by (`unusedEngineOf`), never the
  * manifest. Of a package handed as `unloaded`, one on the server whose code was not loaded, it keeps the same where no
@@ -137,6 +139,8 @@ import { grammarFromFacts } from "./sql-grammar";
 import { composeHostPaging } from "./host-paging";
 import { compileHostReading } from "./connection-field-rules";
 import type { SqlGrammar } from "@libredb/provider-sdk/sql";
+import type { UnavailableEngine } from "@/lib/catalog/client-catalog";
+import { type MissingEngine, missingEngines } from "@/lib/provider-host/missing-engines";
 import { composeReadQueryForms } from "@/lib/sql/read-query-forms";
 import { logger } from "@/lib/logger";
 import { composeSharedSqlWriting } from "./sql-writing";
@@ -418,6 +422,14 @@ export interface RefusedForCatalog {
   readonly engines: readonly string[];
   readonly code: string;
 }
+
+/** An installed package that is not loaded, by its name and its engines: left out of an install, or refused at boot. */
+export interface NotLoadedForCatalog {
+  readonly name: string;
+  readonly engines: readonly MissingEngine[];
+}
+
+const NOT_LOADED_CODES: readonly string[] = Object.freeze(["not-loaded"]);
 
 /** A package a set rule refuses. */
 export interface CatalogConflict {
@@ -1051,6 +1063,8 @@ export function composeServerCatalog(
   unloaded: readonly GrantedPackage[] = [],
   /** Whether an engine of an admitted package is in use; one that is not gets no record (`ServerCatalog.notInUse`). */
   inUse: (engine: string) => boolean = () => true,
+  /** The installed packages that are not loaded; one boot refused is named in `refused` too. */
+  notLoaded: readonly NotLoadedForCatalog[] = [],
 ): ServerCatalog {
   const conflicts = catalogConflicts(admitted, register);
   if (conflicts.length > 0) {
@@ -1285,7 +1299,9 @@ export function composeServerCatalog(
       }) as EngineRecord,
     );
   }
-  const unavailable = new Map<string, Set<string>>();
+  const isNotLoaded = (name: string, id: string) =>
+    notLoaded.some((pkg) => pkg.name === name && pkg.engines.some((engine) => engine.id === id));
+  const codesOf = new Map<string, Set<string>>();
   for (const pkg of refused) {
     for (const id of pkg.engines) {
       if (engines.has(id) || notInUse.has(id)) {
@@ -1293,14 +1309,21 @@ export function composeServerCatalog(
           "composeServerCatalog: an engine of an admitted package is also named by a refused package's lock entry, which the lock refuses as a shared engine",
         );
       }
-      const codes = unavailable.get(id) ?? new Set();
+      if (isNotLoaded(pkg.name, id)) continue;
+      const codes = codesOf.get(id) ?? new Set();
       codes.add(pkg.code);
-      unavailable.set(id, codes);
+      codesOf.set(id, codes);
     }
+  }
+  const unavailable = new Map<string, UnavailableEngine>(
+    [...codesOf].map(([id, codes]) => [id, Object.freeze({ id, codes: Object.freeze([...codes].sort(byText)) })]),
+  );
+  for (const [id, { name, products }] of missingEngines(notLoaded, engines, notInUse, codesOf)) {
+    unavailable.set(id, Object.freeze({ id, codes: NOT_LOADED_CODES, name, products, why: "not-loaded" }));
   }
   return Object.freeze({
     engines,
-    unavailable: new Map([...unavailable].map(([id, codes]) => [id, Object.freeze([...codes].sort(byText))])),
+    unavailable,
     notInUse,
     unloadedFieldClasses: fieldClassesWithoutRecord([...unused, ...away], register),
   });

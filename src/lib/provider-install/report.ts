@@ -8,6 +8,8 @@
  *       "outcome": "written" | "would-write" | "refused" | "registry-failed" | "invocation-failed",
  *       "set", "out", "setDigest": "sha256:<hex>" | null,
  *       "catalog": { "pinned": { "version", "sequence" } | null, "newest": { "version", "sequence" } | null },
+ *       "notNewest": [ "<sentence>" ] (where there is one alone),
+ *       "each": true (of a run with --each alone),
  *       "packages": [ { "name", "version", "integrity", "outcome": "passed" | "refused" | "not-judged" | "bundled",
  *                       "bundledVersion" (of a bundled one alone), "engines", "unpackedSize", "native", "stateDirectory", "ungrantedEngines",
  *                       "lockDigest", "manifest" } ],
@@ -16,9 +18,14 @@
  *
  * - `outcome`: `written` (an install, exit 0), `would-write` (a trial that passed every step, exit 0), `refused`
  *   (exit 1), `registry-failed` (exit 3) or `invocation-failed` (exit 2 once the command line was read). The first two
- *   hold no refusal and a set digest; every other holds at least one refusal.
+ *   hold no refusal and a set digest; every other holds at least one refusal. An install with `each`, in which a package
+ *   that cannot be used is left out by itself, is `written` with a refusal of each package it left out and no other.
  * - `setDigest`: the set's digest as the installer prints it, null when the set could not be read.
  * - `catalog`: the version and sequence of the pinned catalog and of the registry's newest, each null when not read.
+ *   With `--from` or `--each`, both name the one catalog that judged the set, the newest known, which need not be the one
+ *   the set pins.
+ * - `notNewest`: why the catalog that judged the set may not be the newest there is, so that a withdrawal may not be known:
+ *   the registry gave none this Studio can use, or the set pins a newer one. Each is a line on standard output too.
  * - `packages`: each package of the set, in its order. `outcome` is `bundled` when Studio ships a package of its name,
  *   so Studio's own is used and nothing of this one is read or installed, every member below null, `version` the one the
  *   set pins and `bundledVersion` the one Studio ships; `refused` when a refusal names the package version as its
@@ -39,13 +46,25 @@
  *
  *     { "schema", "outcome": "read" | "refused" | "registry-failed" | "invocation-failed",
  *       "catalog": { "version", "sequence", "integrity" } | null,
- *       "rows": [ { "name", "version", "row", "installable", "reasons": [ { "rule", "sentence" } ] } ],
+ *       "date" | null, "from": "registry" | "kept" | "studio" | null, "studio",
+ *       "problem": { "registry", "kind": "no-answer" | "answered" | "refused", "answer" | null } | null,
+ *       "rows": [ { "name", "version", "row", "needs": { "studio" | null } | null, "installable",
+ *                   "reasons": [ { "rule", "sentence" } ] } ],
  *       "refusals": [ { "rule", "subject", "sentence" } ], "timing": { "startedAt", "durationMs" } }
  *
- * - `catalog`: the newest catalog's version, its sequence and the sha512 integrity the installer verified it under, so a
- *   set can pin it (./set.ts).
+ * - `catalog`: the version, the sequence and the sha512 integrity of the newest catalog known (./newest-catalog.ts), so a
+ *   set can pin it (./set.ts); null when the run did not come to it. It is stated beside refusals too: where the registry
+ *   did not answer or its catalog is refused it is the newest of the others, and a run that only could not write its pack
+ *   is `refused`.
+ * - `from`: where that catalog came from, null exactly when `catalog` is; `date`: when it was signed, as the timing's
+ *   start is written, null for one that states no time and without a catalog; `studio`: the version of this Studio.
+ * - `problem`: what the registry, by its host, did in place of giving a catalog this Studio can use. It gave no whole
+ *   answer, or answered with `answer`, such as `HTTP 500`, which that kind alone states, both of a `registry-failed` run
+ *   alone; or its catalog is `refused`. Null where the registry is not what went wrong.
  * - `row` is the catalog's own row, read by the catalog's row reader (`catalogRowRefusals`, ./catalog); `installable` is
- *   true exactly when `reasons` is empty, each reason the installer's rule that would refuse that version here.
+ *   true exactly when `reasons` is empty, each reason the installer's rule that would refuse that version here. `needs` is
+ *   the Studio that version needs where this one is too old for it, its `studio` null when none is known yet; null for a
+ *   version this Studio is new enough for, or whose needs the catalog does not say.
  * - `read` holds the catalog read and no refusal; every other outcome holds at least one refusal.
  *
  * A package's `lockDigest` and `ungrantedEngines` are null together, and one stated with a lock digest states its
@@ -63,6 +82,8 @@ import { decodeJson } from "@/lib/provider-host/provider-artifact";
 import { MANIFEST_BYTE_CAP } from "@/lib/provider-host/provider-artifact";
 import { ENGINE_ID_FORM } from "@/lib/provider-host/providers-lock-format";
 import { type CatalogRow, catalogRowRefusals } from "./catalog";
+import type { NeededStudio } from "./needs";
+import { CATALOG_ORIGINS, type CatalogOrigin } from "./newest-catalog";
 import {
   type DocumentProblem,
   type DocumentRefusal,
@@ -135,10 +156,23 @@ export interface InstallReport {
   readonly set: string;
   readonly out: string;
   readonly setDigest: string | null;
+  /** Stated by an install that leaves out each package it cannot use by itself (`--each`), and by no other run. */
+  readonly each?: true;
   readonly catalog: { readonly pinned: CatalogVersionRead | null; readonly newest: CatalogVersionRead | null };
+  /** That the registry gave no newest catalog this Studio can use, or that the set pins a newer one; stated only then. */
+  readonly notNewest?: readonly string[];
   readonly packages: readonly InstallReportPackage[];
   readonly refusals: readonly RunRefusal[];
   readonly timing: RunTiming & { readonly admissionMs: number | null };
+}
+
+/** What a registry did in place of giving a catalog this Studio can use. */
+export interface RegistryProblem {
+  /** Its host. */
+  readonly registry: string;
+  readonly kind: "no-answer" | "answered" | "refused";
+  /** What it answered, such as `HTTP 500`, stated by the kind `answered` alone. */
+  readonly answer: string | null;
 }
 
 export type CatalogOutcome = "read" | "refused" | "registry-failed" | "invocation-failed";
@@ -154,6 +188,8 @@ export interface CatalogReportRow {
   readonly name: string;
   readonly version: string;
   readonly row: CatalogRow;
+  /** The Studio this version needs, where this one is too old for it. */
+  readonly needs: NeededStudio | null;
   readonly installable: boolean;
   readonly reasons: readonly CatalogRowReason[];
 }
@@ -167,6 +203,12 @@ export interface CatalogReport {
   readonly schema: typeof CATALOG_REPORT_SCHEMA;
   readonly outcome: CatalogOutcome;
   readonly catalog: CatalogPin | null;
+  /** When the catalog was signed, ISO-8601 UTC. */
+  readonly date: string | null;
+  readonly from: CatalogOrigin | null;
+  /** This Studio's own version. */
+  readonly studio: string;
+  readonly problem: RegistryProblem | null;
   readonly rows: readonly CatalogReportRow[];
   readonly refusals: readonly RunRefusal[];
   readonly timing: RunTiming;
@@ -199,6 +241,8 @@ type Shape =
   | { readonly kind: "count" }
   | { readonly kind: "positive" }
   | { readonly kind: "boolean" }
+  /** The value true alone, of a member that says something by being there. */
+  | { readonly kind: "true" }
   | { readonly kind: "enum"; readonly values: readonly string[] }
   | { readonly kind: "nullable"; readonly of: Shape }
   | { readonly kind: "list"; readonly of: Shape }
@@ -250,14 +294,16 @@ const BOOLEAN: Shape = { kind: "boolean" };
 const CATALOG_VERSION = object({ version: VERSION, sequence: { kind: "positive" } });
 const RUN_REFUSAL = object({ rule: RULE, subject: TEXT, sentence: TEXT });
 
-const INSTALL_REPORT = object({
+const INSTALL_REPORT_MEMBERS: Record<string, Shape> = {
   schema: oneOf(INSTALL_REPORT_SCHEMA),
   mode: oneOf("trial", "install"),
   outcome: oneOf("written", "would-write", "refused", "registry-failed", "invocation-failed"),
   set: TEXT,
   out: TEXT,
   setDigest: nullable(form((text) => DIGEST_FORM.test(text))),
+  each: { kind: "true" },
   catalog: object({ pinned: nullable(CATALOG_VERSION), newest: nullable(CATALOG_VERSION) }),
+  notNewest: list(TEXT),
   packages: list(
     object(
       {
@@ -279,17 +325,25 @@ const INSTALL_REPORT = object({
   ),
   refusals: list(RUN_REFUSAL),
   timing: object({ startedAt: TIMESTAMP, durationMs: COUNT, admissionMs: nullable(COUNT) }),
-});
+};
+const INSTALL_REPORT = object(INSTALL_REPORT_MEMBERS, ["each", "notNewest"]);
 
 const CATALOG_REPORT = object({
   schema: oneOf(CATALOG_REPORT_SCHEMA),
   outcome: oneOf("read", "refused", "registry-failed", "invocation-failed"),
   catalog: nullable(object({ version: VERSION, sequence: { kind: "positive" }, integrity: INTEGRITY })),
+  date: nullable(TIMESTAMP),
+  from: nullable(oneOf(...CATALOG_ORIGINS)),
+  studio: VERSION,
+  problem: nullable(
+    object({ registry: TEXT, kind: oneOf("no-answer", "answered", "refused"), answer: nullable(TEXT) }),
+  ),
   rows: list(
     object({
       name: NAME,
       version: VERSION,
       row: { kind: "catalog-row" },
+      needs: nullable(object({ studio: nullable(VERSION) })),
       installable: BOOLEAN,
       reasons: list(object({ rule: RULE, sentence: TEXT })),
     }),
@@ -313,6 +367,9 @@ function check(value: unknown, shape: Shape, pointer: string, refusals: ReportRe
       return;
     case "boolean":
       if (typeof value !== "boolean") refuse("wrong-type");
+      return;
+    case "true":
+      if (value !== true) refuse("value-not-allowed");
       return;
     case "enum":
       if (typeof value !== "string") refuse("wrong-type");
@@ -368,11 +425,23 @@ function readReport<T>(bytes: Uint8Array, shape: Shape, agrees: (report: T) => R
   return disagreements.length > 0 ? disagreements : deepFreeze(report);
 }
 
+/** Whether the refusals of a written install with `each` are those of the packages it left out, each of them named. */
+function namesLeftOut({ packages, refusals }: InstallReport): boolean {
+  const left = new Set(
+    packages
+      .filter(({ outcome }) => outcome === "refused" || outcome === "not-judged")
+      .map(({ name, version }) => `${name}@${version}`),
+  );
+  const named = new Set(refusals.map(({ subject }) => subject));
+  return left.size === named.size && [...named].every((subject) => left.has(subject));
+}
+
 /** Whether an install outcome agrees with the report's mode, refusals and digest. */
 function installOutcomeAgrees(report: InstallReport): boolean {
-  const { outcome, mode, refusals, setDigest } = report;
+  const { outcome, mode, refusals, setDigest, each } = report;
   if (outcome === "written" || outcome === "would-write") {
-    return mode === (outcome === "written" ? "install" : "trial") && refusals.length === 0 && setDigest !== null;
+    const isRefusalFree = each === true && mode === "install" ? namesLeftOut(report) : refusals.length === 0;
+    return mode === (outcome === "written" ? "install" : "trial") && isRefusalFree && setDigest !== null;
   }
   return refusals.length > 0;
 }
@@ -402,6 +471,12 @@ export function readInstallReport(bytes: Uint8Array): InstallReport | ReportRefu
   });
 }
 
+/** Whether what a catalog report says of the registry agrees with its outcome. */
+function problemAgrees({ outcome, problem }: CatalogReport): boolean {
+  if (problem === null) return outcome !== "registry-failed";
+  return outcome === (problem.kind === "refused" ? "refused" : "registry-failed");
+}
+
 /**
  * The catalog report in `bytes`, UTF-8 JSON without a byte order mark, frozen at every level; or every refusal of it,
  * in document order, each frozen.
@@ -412,6 +487,17 @@ export function readCatalogReport(bytes: Uint8Array): CatalogReport | ReportRefu
     const agrees =
       report.outcome === "read" ? report.catalog !== null && report.refusals.length === 0 : report.refusals.length > 0;
     if (!agrees) refusals.push(documentRefusal("report-shape", "/outcome", "value-not-allowed"));
+    if ((report.from === null) !== (report.catalog === null)) {
+      refusals.push(documentRefusal("report-shape", "/from", "value-not-allowed"));
+    }
+    if (report.date !== null && report.catalog === null) {
+      refusals.push(documentRefusal("report-shape", "/date", "value-not-allowed"));
+    }
+    if (!problemAgrees(report)) {
+      refusals.push(documentRefusal("report-shape", "/problem", "value-not-allowed"));
+    } else if (report.problem !== null && (report.problem.kind === "answered") !== (report.problem.answer !== null)) {
+      refusals.push(documentRefusal("report-shape", "/problem/answer", "value-not-allowed"));
+    }
     report.rows.forEach((row, index) => {
       if (row.installable !== (row.reasons.length === 0)) {
         refusals.push(documentRefusal("report-shape", `/rows/${index}/installable`, "value-not-allowed"));

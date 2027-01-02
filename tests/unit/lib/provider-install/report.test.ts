@@ -58,6 +58,10 @@ function catalogReport(): Mutable {
     schema: CATALOG_REPORT_SCHEMA,
     outcome: "read",
     catalog: { version: "1.3.1", sequence: 15, integrity: INTEGRITY },
+    date: "2026-12-10T08:30:00.000Z",
+    from: "registry",
+    studio: "2.10.0",
+    problem: null,
     rows: [
       {
         name: "@libredb/provider-db2",
@@ -72,6 +76,7 @@ function catalogReport(): Mutable {
           withdrawn: null,
           review: null,
         },
+        needs: null,
         installable: false,
         reasons: [
           { rule: "install-native", sentence: "the catalog @libredb/provider-catalog@1.3.1 states a native addon" },
@@ -142,6 +147,45 @@ describe("the install report", () => {
     expect(Array.isArray(readInstallReport(bytes(registry)))).toBe(false);
     const invocation = { ...registry, outcome: "invocation-failed", packages: [] };
     expect(Array.isArray(readInstallReport(bytes(invocation)))).toBe(false);
+  });
+
+  test("an install whose packages stand each alone is written beside the refusals of the ones it left out, and of nothing else", () => {
+    const report = installReport();
+    Object.assign(report, { mode: "install", outcome: "written", each: true });
+    const left = { ...report.packages[0], name: "@libredb/provider-mysql", outcome: "refused" };
+    report.packages.push({ ...left, ungrantedEngines: null, lockDigest: null });
+    const named = { rule: "install-native", subject: "@libredb/provider-mysql@0.1.4", sentence: "it holds an addon" };
+    report.refusals = [named];
+    const read = readInstallReport(bytes(report)) as InstallReport;
+    expect([read.each, read.refusals]).toEqual([true, [named]]);
+    const atOutcome = [refusal("/outcome", "value-not-allowed")];
+    // The same without `each`, a refusal of anything but a package left out, and one left out without a refusal.
+    for (const change of [
+      { each: undefined },
+      { refusals: [named, { ...named, subject: "@libredb/provider-redis@0.1.4" }] },
+      { refusals: [named, { ...named, subject: "/srv/providers/set-a" }] },
+      { refusals: [] },
+      { mode: "trial", outcome: "would-write" },
+    ]) {
+      expect(installRefusals({ ...report, ...change })).toEqual(atOutcome);
+    }
+    for (const each of [false, 1]) {
+      expect(installRefusals({ ...report, each })).toEqual([refusal("/each", "value-not-allowed")]);
+    }
+    // Nothing left out, and a run refused as a whole.
+    const whole = { ...installReport(), mode: "install", each: true };
+    expect(Array.isArray(readInstallReport(bytes({ ...whole, outcome: "written" })))).toBe(false);
+    expect(Array.isArray(readInstallReport(bytes({ ...whole, outcome: "refused", refusals: [named] })))).toBe(false);
+  });
+
+  test("why the catalog may not be the newest is a list of sentences, stated where there is one", () => {
+    const notNewest = ["HTTP 500, so the pack's catalog 1.3.0 judges the set"];
+    const read = readInstallReport(bytes({ ...installReport(), notNewest })) as InstallReport;
+    expect(read.notNewest).toEqual(notNewest);
+    expect(installRefusals({ ...installReport(), notNewest: "HTTP 500" })).toEqual([
+      refusal("/notNewest", "wrong-type"),
+    ]);
+    expect(installRefusals({ ...installReport(), notNewest: [1] })).toEqual([refusal("/notNewest/0", "wrong-type")]);
   });
 
   test("a bundled package states the version Studio ships, and no other outcome does", () => {
@@ -307,6 +351,89 @@ describe("the catalog report", () => {
     expect(catalogRefusals(value)).toEqual([refusal("/catalog/integrity", "missing-key")]);
   });
 
+  test("where the catalog came from is stated exactly with a catalog, and its day only then, null for one without", () => {
+    for (const from of ["registry", "kept", "studio"]) {
+      expect(readCatalogReport(bytes({ ...catalogReport(), from }))).toMatchObject({ from });
+    }
+    expect(readCatalogReport(bytes({ ...catalogReport(), date: null }))).toMatchObject({ date: null });
+    expect(catalogRefusals({ ...catalogReport(), from: "pack" })).toEqual([refusal("/from", "value-not-allowed")]);
+    expect(catalogRefusals({ ...catalogReport(), from: null })).toEqual([refusal("/from", "value-not-allowed")]);
+    expect(catalogRefusals({ ...catalogReport(), date: "2026-12-10" })).toEqual([refusal("/date", "pattern-mismatch")]);
+    const refusals = [{ rule: "install-invocation", subject: "x", sentence: "y" }];
+    const nothing = { ...catalogReport(), outcome: "invocation-failed", catalog: null, rows: [], refusals };
+    expect(catalogRefusals(nothing)).toEqual([
+      refusal("/from", "value-not-allowed"),
+      refusal("/date", "value-not-allowed"),
+    ]);
+    expect(Array.isArray(readCatalogReport(bytes({ ...nothing, from: null, date: null })))).toBe(false);
+  });
+
+  test("a registry that did not answer leaves a report with the rows of the newest catalog known", () => {
+    const refusals = [{ rule: "install-registry", subject: "https://registry.npmjs.org/x", sentence: "HTTP 503" }];
+    const problem = { registry: "registry.npmjs.org", kind: "answered", answer: "HTTP 503" };
+    const report = { ...catalogReport(), outcome: "registry-failed", from: "studio", problem, refusals };
+    expect(readCatalogReport(bytes(report))).toEqual(report as unknown as CatalogReport);
+  });
+
+  test("what the registry did in place of giving its catalog agrees with the outcome, and its answer is stated only where it gave one", () => {
+    const refusals = [{ rule: "install-registry", subject: "https://registry.npmjs.org/x", sentence: "y" }];
+    const registry = "registry.npmjs.org";
+    const refusedOf = (outcome: string, problem: unknown) => {
+      const read = readCatalogReport(
+        bytes({ ...catalogReport(), outcome, problem, refusals: outcome === "read" ? [] : refusals }),
+      );
+      return Array.isArray(read) ? read : [];
+    };
+    const [none, answered, refused] = [
+      { registry, kind: "no-answer", answer: null },
+      { registry, kind: "answered", answer: "HTTP 503" },
+      { registry, kind: "refused", answer: null },
+    ];
+    for (const [outcome, problem] of [
+      ["read", null],
+      ["registry-failed", none],
+      ["registry-failed", answered],
+      ["refused", refused],
+      // A pack that cannot be read or written is no problem of the registry.
+      ["refused", null],
+      ["invocation-failed", null],
+    ] as const) {
+      expect(refusedOf(outcome, problem)).toEqual([]);
+    }
+    for (const [outcome, problem] of [
+      ["read", refused],
+      ["registry-failed", null],
+      ["registry-failed", refused],
+      ["refused", none],
+      ["invocation-failed", answered],
+    ] as const) {
+      expect(refusedOf(outcome, problem)).toEqual([refusal("/problem", "value-not-allowed")]);
+    }
+    for (const problem of [
+      { ...answered, answer: null },
+      { ...none, answer: "HTTP 503" },
+    ]) {
+      expect(refusedOf("registry-failed", problem)).toEqual([refusal("/problem/answer", "value-not-allowed")]);
+    }
+  });
+
+  test("a row states the Studio its version needs, null where none is known, and the report this Studio's own version", () => {
+    const value = catalogReport();
+    for (const needs of [{ studio: "2.11.0" }, { studio: null }]) {
+      value.rows[0].needs = needs;
+      expect((readCatalogReport(bytes(value)) as CatalogReport).rows[0]?.needs).toEqual(needs);
+    }
+    value.rows[0].needs = { studio: "newer" };
+    value.studio = null;
+    expect(catalogRefusals(value)).toEqual([
+      refusal("/studio", "wrong-type"),
+      refusal("/rows/0/needs/studio", "pattern-mismatch"),
+    ]);
+    delete value.rows[0].needs;
+    value.studio = "2.10.0";
+    expect(catalogRefusals(value)).toEqual([refusal("/rows/0/needs", "missing-key")]);
+  });
+
   test("a row the catalog's row reader refuses is refused at its pointer below the row", () => {
     const value = catalogReport();
     value.rows[0].row.native = "yes";
@@ -329,10 +456,14 @@ describe("the catalog report", () => {
     expect(catalogRefusals(reasonless)).toEqual([refusal("/rows/0/installable", "value-not-allowed")]);
     const noCatalog = catalogReport();
     noCatalog.catalog = null;
+    noCatalog.date = null;
+    noCatalog.from = null;
     expect(catalogRefusals(noCatalog)).toEqual([refusal("/outcome", "value-not-allowed")]);
     const refusedClean = catalogReport();
     refusedClean.outcome = "refused";
     refusedClean.catalog = null;
+    refusedClean.date = null;
+    refusedClean.from = null;
     refusedClean.rows = [];
     expect(catalogRefusals(refusedClean)).toEqual([refusal("/outcome", "value-not-allowed")]);
     refusedClean.refusals = [{ rule: "install-integrity", subject: "@libredb/provider-catalog@1.3.1", sentence: "x" }];

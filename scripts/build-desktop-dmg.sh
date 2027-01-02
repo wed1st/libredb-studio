@@ -292,9 +292,62 @@ if [ "$REQUIRE_SIGNED" = "true" ]; then
     echo "Signing gate FAILED: Gatekeeper rejects the bundle (not notarized, or rejected)." >&2
     exit 1
   fi
+  # Notarize and staple the IMAGE. Tauri notarizes and staples the .app inside
+  # it and stops there (tauri-bundler 2.11.4, bundle/macos/app.rs: notarize() is
+  # called on the app bundle; bundle/macos/dmg/mod.rs only signs the image). But
+  # the .dmg is the file the user downloads, so the quarantine flag lands on it,
+  # and a .dmg with no ticket of its own is not notarized at all as far as
+  # Gatekeeper is concerned. Without this the gate below could never pass
+  # and the image would silently never ship, since this job does not hold a
+  # release.
+  if ! xcrun stapler validate "$BUILT" >/dev/null 2>&1; then
+    echo "==> Notarizing the .dmg itself (Tauri notarizes only the .app inside it)"
+    if [ -z "${APPLE_ID:-}" ] || [ -z "${APPLE_PASSWORD:-}" ] || [ -z "${APPLE_TEAM_ID:-}" ]; then
+      echo "Signing gate FAILED: APPLE_ID, APPLE_PASSWORD and APPLE_TEAM_ID are needed to notarize the image." >&2
+      exit 1
+    fi
+    # The status is read, not the exit code. `notarytool submit --wait` exits 0
+    # when Apple ANSWERS, whatever the answer: a rejected image returns
+    # "Invalid" with a zero status, and the staple below would then fail with a
+    # message about stapling, hiding a rejection behind what reads like a
+    # network fault. Tauri reads the status for the same reason.
+    NOTARY_JSON="$WORK_DIR/notary.json"
+    if ! xcrun notarytool submit "$BUILT" \
+      --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" \
+      --wait --timeout 15m --output-format json > "$NOTARY_JSON"; then
+      echo "Signing gate FAILED: the notarization request itself failed (credentials, network, or the 15m wait)." >&2
+      cat "$NOTARY_JSON" >&2 || true
+      exit 1
+    fi
+    NOTARY_STATUS=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("status",""))' "$NOTARY_JSON" 2>/dev/null || true)
+    NOTARY_ID=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("id",""))' "$NOTARY_JSON" 2>/dev/null || true)
+    if [ "$NOTARY_STATUS" != "Accepted" ]; then
+      echo "Signing gate FAILED: Apple answered '${NOTARY_STATUS:-(unreadable)}' for the .dmg." >&2
+      # The answer alone never says why. The log does, and it is the only place
+      # it is written down.
+      if [ -n "$NOTARY_ID" ]; then
+        xcrun notarytool log "$NOTARY_ID" \
+          --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" >&2 || true
+      fi
+      exit 1
+    fi
+    if ! xcrun stapler staple "$BUILT"; then
+      echo "Signing gate FAILED: the notarization ticket could not be stapled to the .dmg." >&2
+      exit 1
+    fi
+  fi
   if ! xcrun stapler validate "$BUILT" 2>&1; then
     echo "Signing gate FAILED: the .dmg carries no stapled notarization ticket." >&2
-    echo "Without it the first launch needs the user to be online and Apple to answer." >&2
+    echo "Without it Gatekeeper has to ask Apple at the first open, and refuses offline." >&2
+    exit 1
+  fi
+  # And the app inside it. Tauri staples the .app but ignores whether that
+  # worked (its staple_app reads the output and not the exit status), and the
+  # `spctl` check above can pass on a machine that is online while the user's
+  # first open is not. An unstapled app inside a stapled image is the one
+  # combination the rest of this gate cannot see.
+  if ! xcrun stapler validate "$APP_BUILT" 2>&1; then
+    echo "Signing gate FAILED: the .app inside carries no stapled ticket of its own." >&2
     exit 1
   fi
   echo "==> Signing gate: signed by team $SIGNED_TEAM, notarized, stapled"

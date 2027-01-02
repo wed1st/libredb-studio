@@ -61,6 +61,7 @@ const TABLES = [
   "provider_set_versions",
   "provider_set_plans",
   "provider_replicas",
+  "provider_packages",
   "storage_owner_claims",
   "settings_versions",
   "settings_secrets",
@@ -245,7 +246,17 @@ async function exerciseTables(url: string, superuser: string): Promise<void> {
       createdAt: now,
       expiresAt: new Date(Date.now() + 600_000).toISOString(),
     };
-    await provider.writeProviderPlan(plan, now);
+    const kept = {
+      name: "@libredb/provider-schema-check",
+      version: "1.0.0",
+      integrity: "i",
+      archive: "AAAA",
+      proof: null,
+      engines: "[]",
+      keptAt: now,
+    };
+    await provider.writeProviderPlan(plan, now, [kept]);
+    reads.provider_packages = (await provider.readKeptPackages([kept]))[0]?.archive === "AAAA";
     reads.provider_set_plans = (await provider.readProviderPlan(plan.id))?.subject === "schema-check";
     await provider.applyProviderPlan({ id: plan.id, author: email, now });
     reads.provider_set_versions = (await provider.readDesiredProviderSet())?.version === 1;
@@ -728,6 +739,7 @@ async function exerciseReseal(url: string, superuser: string): Promise<void> {
     "provider_set_versions",
     "provider_set_plans",
     "provider_replicas",
+    "provider_packages",
     "storage_owner_claims",
     "settings_versions",
     "settings_secrets",

@@ -32,15 +32,25 @@ const READERS: Readonly<Record<string, { readonly reason: string; readonly files
   },
   H: {
     reason:
-      "the word names something else: the list's own key, the showcase's group of package channels, or the packages key of a provider set or a provider catalog",
+      "the word names something else: the list's own key, the showcase's group of package channels, the packages key of a provider set, a provider catalog, a pack or the file of packages an install left out, or the problem of a copy of Studio without some of its packages",
     files: [
       "scripts/generate-channel-showcase.mjs",
       "scripts/isolation-ratchet.ts",
+      "src/components/admin/providers/ProviderRolloutPanel.tsx",
       "src/lib/distribution/channels.generated.ts",
       "src/lib/distribution/deploy-groups.ts",
+      "src/lib/provider-host/providers-missing.ts",
+      "src/lib/provider-install/boot-install.ts",
       "src/lib/provider-install/catalog.ts",
+      "src/lib/provider-install/engines-answer-types.ts",
+      "src/lib/provider-install/engines-view.ts",
+      "src/lib/provider-install/needs.ts",
+      "src/lib/provider-install/pack.ts",
       "src/lib/provider-install/set.ts",
+      "src/lib/storage/kept-packages.ts",
+      "tests/api/admin/engines.test.ts",
       "tests/unit/generate-channel-showcase.test.ts",
+      "tests/unit/lib/provider-install/engines-view.test.ts",
     ],
   },
 };

@@ -67,3 +67,41 @@ export function notInUseFact(name: string): string {
 export function notInUseTypeSentence(name: string): string {
   return `${notInUseFact(name)} An administrator can add it.`;
 }
+
+/** That the package of the engine named `name` is not loaded, without who knows why. */
+export function notLoadedFact(name: string): string {
+  return `The provider package for ${name} was not loaded when Studio started.`;
+}
+
+/**
+ * The refusal of a connection whose `type` names an engine whose installed provider package is not loaded, by the
+ * engine's display name `name`, or its id where nobody knows one. It gives no reason, since everybody reads it.
+ */
+export function notLoadedTypeSentence(name: string): string {
+  return `${notLoadedFact(name)} An administrator finds the reason under Admin, Engines.`;
+}
+
+/** The refusal of a connection whose `type` names an engine whose package is installed and comes at the next start. */
+export function waitingTypeSentence(name: string): string {
+  return `${name} is installed. It opens when Studio restarts.`;
+}
+
+/** What the refusal of an engine no admitted package serves says of it: an `UnavailableEngine` of the client catalog. */
+type UnservedEngine =
+  | { readonly id: string; readonly codes: readonly string[]; readonly why?: undefined }
+  | { readonly name: string; readonly why: "not-loaded" | "waits" };
+
+/**
+ * The refusal of an engine no admitted package serves, for everybody: of an installed package it names the engine and
+ * never a reason. The server and the browser read the one answer.
+ */
+export function unavailableSentence(engine: UnservedEngine): string {
+  switch (engine.why) {
+    case "not-loaded":
+      return notLoadedTypeSentence(engine.name);
+    case "waits":
+      return waitingTypeSentence(engine.name);
+    case undefined:
+      return unavailableTypeSentence(engine.id, engine.codes);
+  }
+}

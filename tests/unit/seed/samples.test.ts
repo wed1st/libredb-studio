@@ -497,6 +497,10 @@ describe("the seed state and the connection record", () => {
     expect(unavailableSentence("provider-refused", "PROVIDER_LOAD_FAILED")).toBe(
       "This sample's provider package was refused when the server started (PROVIDER_LOAD_FAILED), so the sample is not offered. The server log names the package and the reason.",
     );
+    // An installed package that was left out was not refused, and its public code tells an administrator nothing.
+    expect(unavailableSentence("provider-refused", "not-loaded")).toBe(
+      "This sample's provider package was not loaded when the server started, so the sample is not offered. Admin, Engines says why.",
+    );
     expect(unavailableSentence("target-unreadable", "ENOTDIR")).toBe(
       "The server could not check this sample's path (ENOTDIR), so the sample is not created there. The server log names the path.",
     );

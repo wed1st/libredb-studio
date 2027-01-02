@@ -32,8 +32,10 @@ import { type NewestSet, readStoredSet, refusedPlace } from "./stored-set";
  * How long the start waits for the server store: the last attempt, at 31 s, has 4 s to answer. The database the chart
  * brings took 23 to 30 s to accept connections beside a fresh Studio (CI's `Kind Provider Screen`), so a last attempt at
  * 23 s is too early. It fits the chart's startup budget, 60 s, and with the install screen on 180 s at least
- * (docs/HELM_CHART.md, "17. Provider install screen"): this wait, 35 s, plus the installer's deadline,
- * `INSTALLER_DEADLINE_MS` (120 s), is 155 s, which leaves 25 s of the budget for the rest of the server's boot.
+ * (docs/HELM_CHART.md, "17. Provider install screen"): this wait, 35 s, what a store that hangs has for the kept
+ * packages, `KEPT_STORE_MS` at their read and again at their write (20 s), and what the installer has for the registry,
+ * `INSTALL_REGISTRY_SECONDS` (100 s), are 155 s, which leaves 25 s for its own work and the rest of the server's boot. A
+ * start that finds its packages in the store asks the registry nothing.
  */
 export const STORE_WAIT_MS = 35_000;
 const FIRST_PAUSE_MS = 1000;

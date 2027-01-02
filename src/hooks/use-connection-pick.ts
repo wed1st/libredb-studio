@@ -5,9 +5,10 @@ import { requestEngines } from "@/components/admin/engines/engines-request";
 import { lineOf } from "@/components/engines-not-in-use/adding-model";
 import { notAddableText, OUT_OF_DATE, runningText, waitsText } from "@/components/engines-not-in-use/adding-texts";
 import { useEngineCatalog } from "@/hooks/use-client-catalog";
+import { useRefusedPick } from "@/hooks/use-refused-pick";
 import { useToast } from "@/hooks/use-toast";
 import { engineRefusal } from "@/lib/catalog/client-catalog";
-import { unavailableConnectionNotice } from "@/lib/connection-availability";
+import { enginesLabel, unavailableConnectionNotice } from "@/lib/connection-availability";
 import { notInUseFact } from "@/lib/db/type-id-sentences";
 import type { DatabaseConnection } from "@/lib/types";
 
@@ -19,7 +20,10 @@ const ANSWER_MS = 2_000;
 /** One notice at a time: a second pick replaces what the first one said. */
 const PICK_TOAST = "engine-not-in-use";
 
-/** `select` as the lists call it: an administrator who picks a connection of an engine not in use is offered to add it. */
+/**
+ * `select` as the lists call it: an administrator who picks a connection of an engine not in use is offered to add it,
+ * and one of an engine that is not loaded or waits for the restart is led to Admin, Engines.
+ */
 export function useConnectionPick({
   select,
   isAdmin,
@@ -32,12 +36,17 @@ export function useConnectionPick({
 }): Select {
   const engineCatalog = useEngineCatalog();
   const { toast } = useToast();
+  const refusePick = useRefusedPick(isAdmin);
   const picks = useRef(0);
   return useCallback(
     (connection) => {
       picks.current += 1;
       const pick = picks.current;
       const refusal = engineRefusal(engineCatalog, connection.type);
+      if (refusal !== null && isAdmin && enginesLabel(refusal) !== null) {
+        refusePick(connection, refusal, PICK_TOAST);
+        return false;
+      }
       if (refusal?.reason !== "not-in-use" || !isAdmin) return select(connection);
       void (async () => {
         const read = await requestEngines({ signal: AbortSignal.timeout(ANSWER_MS) });
@@ -64,6 +73,6 @@ export function useConnectionPick({
       })();
       return false;
     },
-    [engineCatalog, select, isAdmin, onAddEngine, toast],
+    [engineCatalog, select, isAdmin, onAddEngine, refusePick, toast],
   );
 }

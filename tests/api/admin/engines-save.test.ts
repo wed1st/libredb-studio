@@ -179,6 +179,18 @@ describe("POST /api/admin/engines: a save", () => {
     expect(newest().row.subject).toBe("3 of 4 engines");
   });
 
+  test("writes no entry of a package the next start has no more, and refuses a tick of it", async () => {
+    store.versions.push(choiceVersion(1, [{ package: "@x/alone", inUse: true }]));
+    harness.deps = enginesDependencies(store, { installsFromStore: () => true });
+    expect(await refused({ from: 1, inUse: ["@x/alone", "@acme/own"] })).toMatchObject({
+      status: 400,
+      reason: "choice-unknown",
+    });
+    await save({ from: 1, inUse: ["@x/other"] });
+    expect(newest().set.choice?.map((entry) => entry.package)).toEqual(["@x/alone", "@x/other", "@x/pair"]);
+    expect(newest().row.subject).toBe("1 of 5 engines");
+  });
+
   test("the second of two saves from one version is refused, with who saved the newer one and when", async () => {
     await save({ from: 0, inUse: ["@x/alone"] });
     harness.session = { role: "admin", username: "carol" };

@@ -1018,6 +1018,7 @@ describe("PostgresStorageProvider", () => {
     "provider_set_versions",
     "provider_set_plans",
     "provider_replicas",
+    "provider_packages",
     "storage_owner_claims",
     "settings_versions",
     "settings_secrets",
@@ -1716,9 +1717,9 @@ describe("PostgresStorageProvider", () => {
   const heads = (sql: string[], words = 3): string[] =>
     sql.map((each) => each.replace(/\s+/g, " ").trim().split(" ").slice(0, words).join(" "));
 
-  test("initialize creates the three provider set tables in the same statement as the others", async () => {
+  test("initialize creates the four provider set tables in the same statement as the others", async () => {
     await provider.initialize();
-    for (const table of ["provider_set_versions", "provider_set_plans", "provider_replicas"]) {
+    for (const table of ["provider_set_versions", "provider_set_plans", "provider_replicas", "provider_packages"]) {
       expect(tableDdl()).toContain(`CREATE TABLE IF NOT EXISTS ${table} (`);
     }
   });
@@ -1761,16 +1762,48 @@ describe("PostgresStorageProvider", () => {
     expect(calls[3]).toEqual([expect.stringContaining("FROM provider_set_versions WHERE version = $1"), [2]]);
   });
 
-  test("writeProviderPlan purges the plans expired before the cutoff and inserts the plan in one transaction", async () => {
+  const KEPT: import("@/lib/storage/types").KeptPackage = {
+    name: "@libredb/provider-redis",
+    version: "0.1.4",
+    integrity: `sha512-${"A".repeat(86)}==`,
+    archive: "AAAA",
+    proof: null,
+    engines: "[]",
+    keptAt: "2026-12-15T00:00:00.000Z",
+  };
+  const KEPT_VALUES = [KEPT.name, KEPT.version, KEPT.integrity, KEPT.archive, null, "[]", KEPT.keptAt];
+  /** A set document this build reads, holding `packages` by short name and version. */
+  const setDocument = (packages: Record<string, string>): string =>
+    JSON.stringify({
+      schema: "libredb.provider-set/1",
+      catalog: { version: "1.3.0", integrity: KEPT.integrity },
+      packages: Object.entries(packages).map(([short, version]) => ({
+        name: `@libredb/provider-${short}`,
+        version,
+        integrity: KEPT.integrity,
+      })),
+    });
+
+  test("writeProviderPlan purges the plans expired before the cutoff, inserts the plan, then takes the versions table and keeps its packages, in one transaction", async () => {
     await provider.initialize();
     const client = scriptedClient();
-    await provider.writeProviderPlan(PLAN, "2026-12-14T00:00:00.000Z");
+    await provider.writeProviderPlan(PLAN, "2026-12-14T00:00:00.000Z", [KEPT]);
     expect(heads(client.sql())).toEqual([
       "BEGIN",
       "DELETE FROM provider_set_plans",
       "INSERT INTO provider_set_plans",
+      "LOCK TABLE provider_set_versions",
+      "INSERT INTO provider_packages",
+      "SELECT document FROM",
+      "SELECT document FROM",
+      "DELETE FROM provider_packages",
       "COMMIT",
     ]);
+    expect(client.statements[4].params).toEqual(KEPT_VALUES);
+    // A plan can be applied until it expires, judged at the new plan's own time.
+    expect(client.statements[5].sql).toContain("FROM provider_set_plans WHERE expires_at > $1");
+    expect(client.statements[5].params).toEqual([PLAN.createdAt]);
+    expect(client.statements[7].params).toEqual(["@libredb/provider-catalog", [], []]);
     expect(client.statements[1].params).toEqual(["2026-12-14T00:00:00.000Z"]);
     expect(client.statements[1].sql).toContain("WHERE expires_at < $1");
     expect(client.statements[2].params).toEqual([
@@ -1785,6 +1818,90 @@ describe("PostgresStorageProvider", () => {
       PLAN.createdAt,
       PLAN.expiresAt,
     ]);
+  });
+
+  test("the history is read from its newest end, in parts that grow, until the set before the last change is found", async () => {
+    await provider.initialize();
+    const rows = Array.from({ length: 70 }, (_, index) => ({
+      document: setDocument(index < 20 ? { redis: "0.1.4" } : { acme: `1.0.${index}` }),
+    }));
+    const client = scriptedClient((sql, params) => {
+      if (sql.includes("FROM provider_set_versions")) return { rows: rows.slice(0, params[0] as number) };
+      if (sql.includes("FROM provider_set_plans")) return { rows: [{ document: setDocument({ kafka: "1.0.0" }) }] };
+      return {};
+    });
+    await provider.writeProviderPlan(PLAN, PLAN.createdAt, []);
+    const reads = client.statements.filter(({ sql }) =>
+      sql.includes("FROM provider_set_versions ORDER BY version DESC"),
+    );
+    expect(reads.map(({ params }) => params)).toEqual([[16], [64]]);
+    expect(client.statements.at(-2)?.params).toEqual([
+      "@libredb/provider-catalog",
+      ["@libredb/provider-kafka", "@libredb/provider-redis", "@libredb/provider-acme"],
+      ["1.0.0", "0.1.4", "1.0.20"],
+    ]);
+  });
+
+  test("a document that cannot be read deletes no kept package, and the plan is written", async () => {
+    await provider.initialize();
+    const client = scriptedClient((sql) =>
+      sql.includes("FROM provider_set_versions") ? { rows: [{ document: "{}" }] } : {},
+    );
+    await provider.writeProviderPlan(PLAN, PLAN.createdAt, []);
+    expect(client.sql().filter((sql) => sql.startsWith("DELETE FROM provider_packages"))).toEqual([]);
+    expect(client.sql().at(-1)).toBe("COMMIT");
+  });
+
+  test("readKeptPackages asks for the named packages and the catalog, and gives up after 10 seconds", async () => {
+    await provider.initialize();
+    mockQuery.mockClear();
+    const { keptAt: kept_at, ...columns } = KEPT;
+    mockQuery.mockResolvedValueOnce({ rows: [{ ...columns, kept_at }] });
+    expect(await provider.readKeptPackages([KEPT, { name: "@libredb/provider-acme", version: "1.0.0" }])).toEqual([
+      KEPT,
+    ]);
+    expect((mockQuery.mock.calls as unknown as unknown[][])[0]).toEqual([
+      {
+        text: expect.stringContaining("FROM provider_packages WHERE name = $1 OR (name, version) IN"),
+        values: ["@libredb/provider-catalog", [KEPT.name, "@libredb/provider-acme"], ["0.1.4", "1.0.0"]],
+        query_timeout: 10_000,
+      },
+    ]);
+  });
+
+  test("keepPackages bounds its wait, takes the versions table, and a catalog takes the place of an older one alone", async () => {
+    await provider.initialize();
+    const catalog = { ...KEPT, name: "@libredb/provider-catalog", version: "1.3.0", proof: "{}" };
+    const run = async (held: string[], unproven?: string) => {
+      const client = scriptedClient((sql) =>
+        sql.startsWith("SELECT version FROM provider_packages") ? { rows: held.map((version) => ({ version })) } : {},
+      );
+      await provider.keepPackages([catalog, KEPT], unproven);
+      return client;
+    };
+    const first = await run([]);
+    expect(heads(first.sql())).toEqual([
+      "BEGIN",
+      "SET LOCAL statement_timeout",
+      "SET LOCAL idle_in_transaction_session_timeout",
+      "LOCK TABLE provider_set_versions",
+      "SELECT version FROM",
+      "DELETE FROM provider_packages",
+      "INSERT INTO provider_packages",
+      "INSERT INTO provider_packages",
+      "COMMIT",
+    ]);
+    expect(first.statements[1].sql).toBe("SET LOCAL statement_timeout = 2000");
+    // Before the lock too, so that a connection that dies with it in hand does not hold it against every save.
+    expect(first.statements[2].sql).toBe("SET LOCAL idle_in_transaction_session_timeout = 10000");
+    expect(first.statements[5].params).toEqual([catalog.name, "1.3.0"]);
+    const written = async (held: string[], unproven?: string) =>
+      (await run(held, unproven)).statements
+        .filter(({ sql }) => sql.startsWith("INSERT"))
+        .map(({ params }) => params[0]);
+    expect(await written(["1.2.0"])).toEqual([catalog.name, KEPT.name]);
+    expect(await written(["1.4.0"])).toEqual([KEPT.name]);
+    expect(await written(["1.4.0"], "1.4.0")).toEqual([catalog.name, KEPT.name]);
   });
 
   test("readProviderPlan reads the row as stored, or null", async () => {
@@ -1825,8 +1942,11 @@ describe("PostgresStorageProvider", () => {
       "SELECT COALESCE(MAX(version),",
       "INSERT INTO",
       "DELETE FROM",
+      "SELECT document",
+      "SELECT document",
       "COMMIT",
     ]);
+    expect(client.statements[6].params).toEqual(["2026-12-15T00:10:00.000Z"]);
     expect(client.statements[1].sql).toContain("WHERE id = $1 FOR UPDATE");
     expect(client.statements[2].sql).toBe("LOCK TABLE provider_set_versions IN EXCLUSIVE MODE");
     expect(client.statements[4].params).toEqual([
@@ -2379,6 +2499,7 @@ describe("PostgresStorageProvider", () => {
     "provider_set_versions",
     "provider_set_plans",
     "provider_replicas",
+    "provider_packages",
     "storage_owner_claims",
     "settings_versions",
     "settings_secrets",
@@ -2406,6 +2527,7 @@ describe("PostgresStorageProvider", () => {
         '"studio".storage_owner_claims_moved_subject',
       ];
       mockQuery.mockImplementation(async (sent: string | SettingsRead) => {
+        if (typeof sent !== "string" && sent.text.includes("provider_packages")) return { rows: [] };
         if (typeof sent !== "string")
           return [{ rows: [] }, { rows: [{ version: null, sealed: "{}", rolsuper: false }] }];
         const sql = sent;
@@ -2461,7 +2583,9 @@ describe("PostgresStorageProvider", () => {
       await qualified.readDesiredProviderSet();
       await qualified.listProviderSetVersions();
       await qualified.readProviderSetVersion(1);
-      await qualified.writeProviderPlan(PLAN, PLAN.createdAt);
+      await qualified.writeProviderPlan(PLAN, PLAN.createdAt, [KEPT]);
+      await qualified.readKeptPackages([KEPT]);
+      await qualified.keepPackages([{ ...KEPT, name: "@libredb/provider-catalog" }]);
       await qualified.readProviderPlan(PLAN.id);
       await qualified.applyProviderPlan({ id: PLAN.id, author: "a@example.com", now: PLAN.createdAt });
       await qualified.saveProviderSet(SAVE);

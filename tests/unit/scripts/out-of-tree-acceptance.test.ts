@@ -86,6 +86,7 @@ import {
   textBoundProblems,
   toolListProblems,
   toolRefusalProblems,
+  notLoadedProblems,
   unavailableProblems,
   unconfirmedProblems,
   unknownToolProblems,
@@ -234,7 +235,8 @@ const SAMPLES = {
   admittedLine: `[INFO ] [2026-11-25T18:02:02.835Z] {route=provider-boot, package=${fixture.name} ${fixture.version}, engines=${engineId}, directory=operator} A provider package was admitted`,
   refusalLine: `[WARN ] [2026-11-25T18:00:30.243Z] {route=provider-boot} PROVIDER_DIGEST_MISMATCH: ${fixture.name} ${fixture.version}: its files differ from the digest its lock entry pins`,
   unavailableBody: {
-    error: `The connection type "${engineId}" is served by a provider package this LibreDB Studio refused when it started (PROVIDER_DIGEST_MISMATCH), so no provider can open it; the server's log names the package and why.`,
+    error:
+      "The provider package for Acme was not loaded when Studio started. An administrator finds the reason under Admin, Engines.",
     code: "PROVIDER_UNAVAILABLE",
     statusCode: 503,
     kind: "provider-unavailable",
@@ -1535,19 +1537,29 @@ describe("the out-of-tree acceptance's checks over captured output", () => {
     );
   });
 
-  test("an unavailable answer must carry the code PROVIDER_UNAVAILABLE exactly and name the refusal code, so IDENTITY_PROVIDER_UNAVAILABLE fails", () => {
-    const refusal = STUDIO.digestMismatch;
-    const body = { code: STUDIO.unavailable, error: `${refusal}: fixture-provider 1.0.0: its files differ` };
-    expect(unavailableProblems({ status: 503, body }, refusal)).toEqual([]);
-    expect(unavailableProblems({ status: 200, body }, refusal)).not.toEqual([]);
+  test("an unavailable answer must carry the code PROVIDER_UNAVAILABLE exactly, so IDENTITY_PROVIDER_UNAVAILABLE fails", () => {
+    const body = { code: STUDIO.unavailable, error: "The provider package was not loaded" };
+    expect(unavailableProblems({ status: 503, body })).toEqual([]);
+    expect(unavailableProblems({ status: 200, body })).not.toEqual([]);
     const identity = { ...body, code: "IDENTITY_PROVIDER_UNAVAILABLE" };
-    expect(unavailableProblems({ status: 503, body: identity }, refusal)).not.toEqual([]);
-    expect(unavailableProblems({ status: 503, body: { code: STUDIO.unavailable } }, refusal).join(" ")).toContain(
-      refusal,
-    );
-    expect(unavailableProblems({ status: 400, body: { code: "PROVIDER_UNKNOWN" } }, refusal)).not.toEqual([]);
-    expect(unavailableProblems({ status: 503, body: SAMPLES.unavailableBody }, refusal)).toEqual([]);
-    expect(unavailableProblems({ status: 400, body: SAMPLES.unknownBody }, refusal)).not.toEqual([]);
+    expect(unavailableProblems({ status: 503, body: identity })).not.toEqual([]);
+    expect(unavailableProblems({ status: 400, body: { code: "PROVIDER_UNKNOWN" } })).not.toEqual([]);
+    expect(unavailableProblems({ status: 503, body: SAMPLES.unavailableBody })).toEqual([]);
+    expect(unavailableProblems({ status: 400, body: SAMPLES.unknownBody })).not.toEqual([]);
+  });
+
+  test("the engine list after a refused boot must name the engine as not loaded", () => {
+    const listed = (entry: unknown) => ({ status: 200, body: { engines: [], unavailable: [entry] } });
+    const entry = { id: engineId, codes: ["not-loaded"], name: "Acme", products: [], why: "not-loaded" };
+    expect(notLoadedProblems(listed(entry), engineId)).toEqual([]);
+    for (const answer of [
+      listed({ ...entry, id: "another" }),
+      listed({ id: engineId, codes: ["PROVIDER_DIGEST_MISMATCH"] }),
+      { ...listed(entry), status: 401 },
+      { status: 200, body: {} },
+    ]) {
+      expect(notLoadedProblems(answer, engineId).join(" ")).toContain(engineId);
+    }
   });
 
   test("an explain answer must be 400 FACET_NOT_OFFERED naming explain, not-sent, so a 200, a 501 or another code fails", () => {

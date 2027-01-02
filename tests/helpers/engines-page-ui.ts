@@ -17,6 +17,8 @@ export function engineRow(id: string, extra: Partial<EngineRow> = {}): EngineRow
     saved: null,
     proposed: false,
     samples: false,
+    leaves: false,
+    next: null,
     ...extra,
   };
 }

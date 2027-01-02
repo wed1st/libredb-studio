@@ -143,8 +143,16 @@ export function enabledProvidersListed(): readonly string[] | null {
   ];
 }
 
-/** The refusal of a list whose entries `unknown` name no engine: by the first of them, or of a list with no entry. */
-function listRefusal(unknown: readonly string[]): DatabaseConfigError {
+/**
+ * The refusal of a list that leaves no engine to open: by the first of its entries whose package was not loaded
+ * (`notLoaded`), by the first of those that name no engine (`unknown`), or of a list with no entry.
+ */
+function listRefusal(unknown: readonly string[], notLoaded: readonly string[] = []): DatabaseConfigError {
+  if (notLoaded.length > 0) {
+    return new DatabaseConfigError(
+      `LIBREDB_ENABLED_PROVIDERS names ${JSON.stringify(notLoaded[0])}, and its provider package was not loaded when Studio started, so no connection can be opened. An administrator finds the reason under Admin, Engines.`,
+    );
+  }
   return new DatabaseConfigError(
     unknown.length === 0
       ? "LIBREDB_ENABLED_PROVIDERS is set but lists no connection type id. Leave it unset to enable every provider."
@@ -152,10 +160,12 @@ function listRefusal(unknown: readonly string[]): DatabaseConfigError {
   );
 }
 
-/** The refusal of a saved choice none of whose packages is on this server, with none of the operator's in use. */
-function choiceRefusal(): DatabaseConfigError {
+/** The refusal of a saved choice that leaves no engine to open: some of its packages were `missing` at the start, or none is here. */
+function choiceRefusal(missing: readonly string[] = []): DatabaseConfigError {
   return new DatabaseConfigError(
-    "No engine of the saved choice is on this server, so no connection can be opened. An administrator chooses the engines under Admin, Engines.",
+    missing.length > 0
+      ? "No engine of the saved choice was loaded when Studio started, so no connection can be opened. An administrator finds the reason under Admin, Engines."
+      : "No engine of the saved choice is on this server, so no connection can be opened. An administrator chooses the engines under Admin, Engines.",
   );
 }
 
@@ -174,7 +184,9 @@ export function readEnabledProviders(): EnabledProviders {
   if (choice !== null) {
     if (!("types" in choice)) return { kind: "every" };
     if (choice.types.length === 0) {
-      return { kind: "refused", error: choice.source === "stored" ? choiceRefusal() : listRefusal(choice.unknown) };
+      const error =
+        choice.source === "stored" ? choiceRefusal(choice.missing) : listRefusal(choice.unknown, choice.notLoaded);
+      return { kind: "refused", error };
     }
     return { kind: "listed", types: choice.types };
   }

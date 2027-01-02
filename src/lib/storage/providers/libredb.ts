@@ -20,6 +20,7 @@ import {
   PASSKEY_CREDENTIALS,
   PASSKEY_SPENT_CHALLENGES,
   PASSKEY_USERS,
+  PROVIDER_PACKAGES,
   PROVIDER_REPLICAS,
   PROVIDER_SET_PLANS,
   PROVIDER_SET_VERSIONS,
@@ -44,11 +45,16 @@ import {
   ownerKeysOf,
   undecidedClaim,
 } from "../owner-claim-row";
+import { packagesNeeded, replacesCatalog } from "../kept-packages";
 import { subjectOwnerKey } from "../owner-key";
 import { passkeyFromRow, type PasskeyRow } from "../passkey-row";
 import {
   connectionEnginesOf,
   historyRow,
+  KEPT_PACKAGE_COLUMNS,
+  keptPackageFromRow,
+  type KeptPackageRow,
+  keptPackageValues,
   PLAN_COLUMNS,
   planFromRow,
   planValues,
@@ -70,11 +76,13 @@ import type {
   AccountWriteOptions,
   CredentialEnvelopeState,
   DeploymentMetaInitResult,
+  KeptPackage,
   LegacyUserConfigRow,
   OwnerClaimOffer,
   OwnerClaimRefusal,
   OwnerConnectionsReseal,
   OwnerRowsMove,
+  PackageKey,
   PasskeyMatch,
   PasskeyRegistrationWrite,
   PasskeyRemovalWrite,
@@ -117,6 +125,7 @@ import {
 } from "../types";
 import { storageLocation } from "@/lib/data-dir";
 import { legacyRowIsAdmin } from "@/lib/masking-policy-config";
+import { CATALOG_PACKAGE } from "@/lib/provider-install/package-rules";
 import { logger } from "@/lib/logger";
 import type { DatabaseConnection } from "@/lib/types";
 
@@ -220,6 +229,44 @@ function appendSetVersion(tx: Transaction, save: ProviderSetSave): ProviderSetVe
   const written = savedVersion(save);
   PROVIDER_SET_VERSIONS.insert(tx, rowOf<ProviderSetVersionRow>(SET_VERSION_COLUMNS, setVersionValues(written)));
   return written;
+}
+
+/** Writes `rows` beside the kept packages. */
+function keep(tx: Transaction, rows: readonly KeptPackage[], unproven?: string): void {
+  for (const row of rows) {
+    if (row.name === CATALOG_PACKAGE) {
+      const others = Array.from(PROVIDER_PACKAGES.keys(tx, row.name)).filter(([, version]) => version !== row.version);
+      if (!replacesCatalog(others[0]?.[1], row.version, unproven)) continue;
+      for (const other of others) PROVIDER_PACKAGES.delete(tx, ...other);
+    }
+    const held = PROVIDER_PACKAGES.get(tx, row.name, row.version);
+    const { kept_at: _time, ...written } = rowOf<KeptPackageRow>(KEPT_PACKAGE_COLUMNS, keptPackageValues(row));
+    const isSame = (Object.keys(written) as (keyof typeof written)[]).every(
+      (column) => held?.[column] === written[column],
+    );
+    if (!isSame) PROVIDER_PACKAGES.put(tx, { ...written, kept_at: row.keptAt });
+  }
+}
+
+/** Deletes every kept package that neither the versions nor the plans open at `now` need. */
+function deleteUnneededPackages(tx: Transaction, now: string): void {
+  const plans = PROVIDER_SET_PLANS.rows(tx).filter((plan) => plan.expires_at > now);
+  const needed = packagesNeeded(
+    documentsIn(tx),
+    plans.map((plan) => plan.document),
+  );
+  if (needed === null) return;
+  const stays = new Set(needed.packages.map(({ name, version }) => JSON.stringify([name, version])));
+  for (const key of [...PROVIDER_PACKAGES.keys(tx)]) {
+    if (key[0] !== CATALOG_PACKAGE && !stays.has(JSON.stringify(key))) PROVIDER_PACKAGES.delete(tx, ...key);
+  }
+}
+
+/** The documents of the set's versions, newest first, each read when it is asked for. */
+function* documentsIn(tx: Transaction): Generator<string> {
+  for (const version of versionsIn(tx, PROVIDER_SET_VERSIONS)) {
+    yield (PROVIDER_SET_VERSIONS.get(tx, String(version)) as ProviderSetVersionRow).document;
+  }
 }
 
 /** The versions of the settings, the newest first; a row below 1 is none. */
@@ -535,10 +582,17 @@ export class LibreDBStorageProvider implements SealableStorageProvider {
     return row === undefined ? null : setVersionFromRow(row);
   }
 
-  async writeProviderPlan(plan: StoredProviderPlan, purgeExpiredBefore: string): Promise<void> {
+  async writeProviderPlan(
+    plan: StoredProviderPlan,
+    purgeExpiredBefore: string,
+    kept: readonly KeptPackage[],
+    unproven?: string,
+  ): Promise<void> {
     this.transact((tx) => {
       PROVIDER_SET_PLANS.deleteWhere(tx, (row) => row.expires_at < purgeExpiredBefore);
       PROVIDER_SET_PLANS.insert(tx, rowOf<ProviderPlanRow>(PLAN_COLUMNS, planValues(plan)));
+      keep(tx, kept, unproven);
+      deleteUnneededPackages(tx, plan.createdAt);
     });
   }
 
@@ -555,6 +609,7 @@ export class LibreDBStorageProvider implements SealableStorageProvider {
       if (plan.expiresAt <= apply.now) throw new ProviderSetConflict("plan-expired");
       const written = appendSetVersion(tx, { ...plan, author: apply.author, now: apply.now });
       PROVIDER_SET_PLANS.delete(tx, plan.id);
+      deleteUnneededPackages(tx, apply.now);
       return written;
     });
   }
@@ -562,6 +617,20 @@ export class LibreDBStorageProvider implements SealableStorageProvider {
   /** One transaction holds the store file's writes from the compare to the insert, and one process the store file. */
   async saveProviderSet(save: ProviderSetSave): Promise<ProviderSetVersion> {
     return this.transact((tx) => appendSetVersion(tx, save));
+  }
+
+  async readKeptPackages(wanted: readonly PackageKey[]): Promise<KeptPackage[]> {
+    return this.transact((tx) => {
+      const keys = [
+        ...PROVIDER_PACKAGES.keys(tx, CATALOG_PACKAGE),
+        ...wanted.map(({ name, version }) => [name, version]),
+      ];
+      return keys.flatMap((key) => PROVIDER_PACKAGES.get(tx, ...key) ?? []).map(keptPackageFromRow);
+    });
+  }
+
+  async keepPackages(rows: readonly KeptPackage[], unproven?: string): Promise<void> {
+    this.transact((tx) => keep(tx, rows, unproven));
   }
 
   async readProviderSetHistory(limit: number): Promise<ProviderSetHistoryRow[]> {

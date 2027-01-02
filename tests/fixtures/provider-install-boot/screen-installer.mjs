@@ -24,6 +24,10 @@ if (command === "catalog") {
       schema: "libredb.provider-catalog-report/1",
       outcome: "read",
       catalog: { version: "1.3.1", sequence: 15, integrity: `sha512-${"C".repeat(85)}A==` },
+      date: startedAt,
+      from: "registry",
+      studio: "2.10.0",
+      problem: null,
       rows: [
         {
           name: "@libredb/provider-prometheus",
@@ -38,6 +42,7 @@ if (command === "catalog") {
             withdrawn: null,
             review: null,
           },
+          needs: null,
           installable: true,
           reasons: [],
         },

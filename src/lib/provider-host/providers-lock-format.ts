@@ -58,6 +58,9 @@ import type { LockRefusal, LockShapeRule } from "./provider-refusals";
 /** The lock's file name in the providers directory. */
 export const LOCK_FILE_NAME = "providers.lock.json";
 
+/** The name of the file beside the lock that says which packages an install left out (./providers-missing.ts). */
+export const MISSING_FILE_NAME = "providers.missing.json";
+
 /** The format's version, the one the serializer writes. */
 const LOCK_VERSION = 2;
 

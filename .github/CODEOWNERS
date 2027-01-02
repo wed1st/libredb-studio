@@ -11,6 +11,10 @@
 /src/lib/provider-host/providers-lock-format.ts @cevheri
 /src/lib/provider-host/boot.ts @cevheri
 /src/lib/provider-host/composed-admission.ts @cevheri
+/src/lib/provider-install/verify.ts @cevheri
+/src/lib/provider-install/needs.ts @cevheri
+/src/lib/provider-install/newest-catalog.ts @cevheri
+/scripts/own-studio.mjs @cevheri
 /tests/unit/db/register-package-row-census.test.ts @cevheri
 /tests/unit/codeowners.test.ts @cevheri
 /.github/CODEOWNERS @cevheri

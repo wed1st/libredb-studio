@@ -64,6 +64,23 @@ describe("the groups", () => {
 });
 
 describe("what a save sends and changes", () => {
+  test("an installed package: one that waits comes, one that leaves goes and is not sent, one not loaded is only chosen", () => {
+    const waiting = unusedRow("waiting", { origin: "operator", state: "waiting", saved: true });
+    const leaving = engineRow("leaving", { origin: "operator", leaves: true });
+    const broken = unusedRow("broken", { origin: "operator", state: "not-loaded", saved: true });
+    const answer = chosen({ rows: [kafka, waiting, leaving, broken] });
+    expect(changeAtRestart(answer)).toEqual({ comes: ["waiting"], goes: ["leaving"] });
+    expect(changeAtRestart({ ...answer, saved: null })).toEqual({ comes: ["waiting"], goes: ["leaving"] });
+    expect(tickedPackages(answer, {})).toEqual(["@x/kafka", "@x/waiting", "@x/broken"]);
+    expect(countTicks(answer, { "@x/broken": false }).change).toEqual({ comes: [], goes: ["broken"] });
+    expect(isSomethingToSave(answer, { "@x/broken": true, "@x/kafka": false, "@x/waiting": false })).toBe(false);
+    expect(changeOfGoingBack(answer, 0).comes).toEqual([]);
+    expect(names(answer)).toEqual([
+      ["in-use", ["kafka", "waiting"]],
+      ["not-in-use", ["leaving", "broken"]],
+    ]);
+  });
+
   test("never a refused package, which no tick changes", () => {
     expect(tickedPackages(chosen(), {})).toEqual(["@x/kafka", "@x/own"]);
     const counts = countTicks(chosen(), { "@x/late": true, "@x/kafka": false });

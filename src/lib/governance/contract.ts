@@ -86,7 +86,7 @@ export const LISTENER_STATES = ["listening", "reconnecting", "polling", "deaf"] 
 export const FRESHNESS_STATES = ["loading", "ok", "degraded", "unavailable", "misconfigured", "incompatible"] as const;
 type FreshnessState = (typeof FRESHNESS_STATES)[number];
 
-/** The `status` of the `GET /api/ready` body. `ready` is answered only with governance off. */
+/** The `status` of the `GET /api/ready` body. `ready` is answered only with governance off, where `degraded` is the other. */
 export const READINESS_STATUSES = ["ready", "ok", "degraded", "loading", "misconfigured", "incompatible"] as const;
 type ReadinessStatus = (typeof READINESS_STATUSES)[number];
 
@@ -110,6 +110,12 @@ export const READINESS_BY_FRESHNESS: Readonly<Record<FreshnessState, ReadinessAn
 
 /** What `GET /api/ready` answers when governance is off. */
 export const READINESS_WITHOUT_GOVERNANCE: ReadinessAnswer = { status: "ready", httpStatus: 200 };
+
+/**
+ * What it answers when governance is off and an installed provider package that is wanted is not loaded. 200, since
+ * everything else serves and the reason is on Admin, Engines. Under governance the status stays the snapshot's.
+ */
+export const READINESS_PROVIDERS_MISSING: ReadinessAnswer = { status: "degraded", httpStatus: 200 };
 
 /**
  * The keys a sealed credential's plaintext may carry, all strings (docs/GOVERNANCE.md#sealed-credentials-lsb1). Each

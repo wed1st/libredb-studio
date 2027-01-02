@@ -213,6 +213,7 @@ A change to the SDK or to a provider reaches Studio as a release there and then 
 2. Rewrite the lockfile of what moved: `bun install` at the root for the SDK, and `bun install --ignore-scripts --linker=hoisted` inside `distribution/bundled/` for the set, since `bundled:install` refuses a list its lockfile does not match.
 3. Run `bun run bundled:install`, then `bun run bundled:review`, `bun run providers:docs` and `bun scripts/generate-governance-manifest.ts --write`, and commit what they rewrite: `distribution/bundled-review.json`, the generated provider list and the governance contract manifest, whose engine catalog is read from the bundled packages ([GOVERNANCE.md](GOVERNANCE.md#engine-catalog)).
    A new package or a new engine id also needs the catalog that lists it: set the new exact version of `@libredb/provider-catalog` in the root `package.json`, run `bun install` and `bun run engines:reserved`, and commit `distribution/reserved-engines.json`.
+   That pinned version is also the catalog Studio comes with: `scripts/build-install-module.mjs` puts it into `dist/providers-install.mjs` and fails on another installed version.
 
 [`tests/unit/write-confirmation-set.test.ts`](../tests/unit/write-confirmation-set.test.ts) fails until the review matches the installed set, so a bump that changes a grant or a confirmation record shows it as a diff of the review.
 [`tests/unit/reserved-engines.test.ts`](../tests/unit/reserved-engines.test.ts) holds the reserved engine ids to the installed catalog and to the bundled set.

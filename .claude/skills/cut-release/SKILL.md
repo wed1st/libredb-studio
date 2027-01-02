@@ -55,6 +55,7 @@ make -C operator bundle       # CSV version + controller image tag (reads packag
 provider package published since the last one is reserved only when this step runs: set
 `@libredb/provider-catalog` in the root `package.json` to its newest version on npm, run `bun install` and
 `bun run engines:reserved`, and commit `package.json`, `bun.lock` and `distribution/reserved-engines.json`.
+That version is also the catalog this release comes with.
 
 **Check `Chart.yaml`'s `description` against the engines that ship.** It is the string Rancher renders
 on its Apps catalog card and ArtifactHub shows beside the chart, `chart:bump` never touches it, and it
@@ -321,6 +322,7 @@ Then check what no registry row shows:
   Dispatch it by hand to re-run.
 - Provenance on one downloaded asset and the image, since a green job proves only that the attestation step ran: `gh attestation verify <asset> --repo libredb/libredb-studio`, `gh attestation verify oci://ghcr.io/libredb/libredb-studio:<version> --repo libredb/libredb-studio`, and `npm audit signatures` after installing the package.
 - The arm64 `.deb` on an arm64 machine, since the CI smoke boots amd64 only.
+- After the release is on npm, start `release.yml` of libredb-studio-plugins by hand, so that the next catalog names this release for the versions that need it.
 - Only when the release raises `engines.node`: `npm deprecate '@libredb/studio@<=<last version below the floor>' '<message naming the new Node requirement and the container image as the alternative>'`, so the users npm silently pins there are told why.
   It hides and unpublishes nothing, and `npm deprecate '<range>' ''` undoes it.
 - For a release candidate: the release is `isPrerelease` and `releases/latest` still names the last release, `latest` on npm and the three `latest<suffix>` image digests have not moved, `snap info libredb-studio` shows the candidate on `candidate` only, there is no chart release, no operator catalog submission and no tap push, winget, Chocolatey and AUR skipped, and a day later `node scripts/distribution-check.mjs --json` shows no `observed` value changed against the run saved before the tag, apart from the `helm` row.

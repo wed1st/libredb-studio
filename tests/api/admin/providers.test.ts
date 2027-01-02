@@ -17,7 +17,8 @@ import { logger } from "@/lib/logger";
 import { admitProvidersAtBoot } from "@/lib/provider-host/boot";
 import { engineChoice, forgetEngineChoice, recordEngineChoice } from "@/lib/provider-host/engine-choice";
 import { forgetProviderPackageStates } from "@/lib/provider-host/package-states";
-import { forgetProvidersDirectory } from "@/lib/provider-host/providers-dir";
+import { notLoadedPackages, recordNotLoaded } from "@/lib/provider-host/not-loaded";
+import { forgetProvidersDirectory, providersDirectory } from "@/lib/provider-host/providers-dir";
 import {
   forgetProviderInstallConfig,
   forgetProviderInstallOutcome,
@@ -56,6 +57,9 @@ mock.module("@/lib/auth", () => ({
     return s ? { kind: "authenticated", session: s } : { kind: "anonymous" };
   }),
 }));
+
+/** The operator's directory of this process. */
+const operatorDirectory = () => providersDirectory() as string;
 
 const installStore = new FakeProviderSetStore();
 mock.module("@/lib/provider-install/screen-dependencies", () => ({
@@ -280,7 +284,31 @@ describe("GET /api/admin/providers", () => {
         },
       ],
       choice: { source: "browser-storage" },
-      install: { mode: "off", unavailable: "install-local-storage" },
+      install: {
+        mode: "off",
+        unavailable: "install-local-storage",
+        notLoaded: [
+          {
+            name: "acme-admin-c",
+            version: "1.0.0",
+            kind: "refused",
+            why: "This Studio does not accept it: another provider package here has the same name or engine.",
+            helps: "Install another version, or remove it.",
+            rule: "PROVIDER_ID_COLLISION",
+            sentence:
+              "PROVIDER_ID_COLLISION: acme-admin-c 1.0.0: it serves an engine id a package of Studio's bundled providers directory serves: acme-admin-a 1.0.0",
+          },
+          {
+            name: "acme-admin-d",
+            version: "1.0.0",
+            kind: "refused",
+            why: "This Studio does not accept it: its code failed when Studio loaded it.",
+            helps: "Install another version, or remove it.",
+            rule: "PROVIDER_LOAD_FAILED",
+            sentence: "PROVIDER_LOAD_FAILED: acme-admin-d 1.0.0: its entry threw while it was imported",
+          },
+        ],
+      },
     });
   });
 
@@ -294,6 +322,48 @@ describe("GET /api/admin/providers", () => {
       expect(await choiceOf()).toBeNull();
     } finally {
       if (recorded !== null) recordEngineChoice(recorded);
+    }
+  });
+
+  test("install names each package this process did not load, with why and what helps, and no path of the server", async () => {
+    const recorded = notLoadedPackages();
+    const entry = {
+      name: "@acme/one",
+      version: "1.0.0",
+      engines: [{ id: "one", name: "One", products: [] }],
+      kind: "withdrawn" as const,
+      rule: "install-withdrawn",
+      about: { reason: "It lost rows.", replacement: "1.0.1" },
+    };
+    const answered = {
+      name: "@acme/one",
+      version: "1.0.0",
+      kind: "withdrawn" as const,
+      why: "Version 1.0.0 was withdrawn: It lost rows.",
+      helps: "Version 1.0.1 can be installed in its place.",
+      rule: "install-withdrawn",
+      reason: "It lost rows.",
+      replacement: "1.0.1",
+    };
+    const installOf = async () => (await parseResponseJSON<ProviderPackagesResponse>(await GET(request()))).install;
+    try {
+      recordNotLoaded([{ ...entry, sentence: `${operatorDirectory()}/one: withdrawn` }], null);
+      expect((await installOf()).notLoaded).toEqual([
+        { ...answered, sentence: "<providers directory>/one: withdrawn" },
+      ]);
+      recordProviderInstallConfig({
+        directory: scratch,
+        grantsFile: null,
+        installer: "/opt/i.mjs",
+        bundledDirectory: "/app/p",
+      });
+      recordProviderInstallOutcome({ bootedAt: "", served: null, applied: null, failure: null });
+      recordNotLoaded([{ ...entry, sentence: `${scratch}/one: withdrawn` }], null);
+      expect((await installOf()).notLoaded).toEqual([{ ...answered, sentence: "<install directory>/one: withdrawn" }]);
+    } finally {
+      forgetProviderInstallConfig();
+      forgetProviderInstallOutcome();
+      recordNotLoaded(recorded, null);
     }
   });
 
@@ -311,7 +381,14 @@ describe("GET /api/admin/providers", () => {
       failedDigest: desired.digest,
       refusals: [{ rule: "install-directory-refused", sentence: `${scratch}/studio-0/set-1: differs` }],
     };
-    recordProviderInstallOutcome({ bootedAt: "2026-12-15T09:00:00.000Z", served: null, applied: null, failure });
+    recordProviderInstallOutcome({
+      bootedAt: "2026-12-15T09:00:00.000Z",
+      served: null,
+      applied: null,
+      failure: { ...failure, missing: [] },
+    });
+    const notLoaded = notLoadedPackages();
+    recordNotLoaded([], null);
     try {
       const body = await parseResponseJSON<ProviderPackagesResponse>(await GET(request()));
       const { document: _document, ...summary } = desired;
@@ -325,10 +402,17 @@ describe("GET /api/admin/providers", () => {
         },
         desiredIsEmpty: false,
         bundledInSet: [],
+        notLoaded: [],
       });
       recordProviderInstallOutcome({
         bootedAt: "2026-12-15T09:00:00.000Z",
-        served: { version: 2, digest: desired.digest, directory: "/var/lib/libredb/providers/studio-0/set-x" },
+        served: {
+          version: 2,
+          digest: desired.digest,
+          directory: "/var/lib/libredb/providers/studio-0/set-x",
+          packages: [],
+          missing: { packages: [], problem: null },
+        },
         applied: { version: 2, digest: desired.digest },
         failure: null,
       });
@@ -340,14 +424,17 @@ describe("GET /api/admin/providers", () => {
         failure: null,
         desiredIsEmpty: false,
         bundledInSet: [],
+        notLoaded: [],
       });
       installStore.versions.length = 0;
       expect((await parseResponseJSON<ProviderPackagesResponse>(await GET(request()))).install).toMatchObject({
         desired: null,
         desiredIsEmpty: false,
         bundledInSet: [],
+        notLoaded: [],
       });
     } finally {
+      recordNotLoaded(notLoaded, null);
       installStore.versions.length = 0;
       forgetProviderInstallConfig();
       forgetProviderInstallOutcome();
@@ -414,13 +501,22 @@ describe("GET /api/admin/providers", () => {
       bundledDirectory: "/app/p",
     });
     recordProviderInstallOutcome({ bootedAt: "", served: null, applied: null, failure: null });
+    const notLoaded = notLoadedPackages();
+    recordNotLoaded([], null);
     try {
       const res = await GET(request());
       expect(res.status).toBe(200);
       const body = await parseResponseJSON<ProviderPackagesResponse>(res);
       expect(body.packages.length).toBeGreaterThan(0);
-      expect(body.install).toMatchObject({ mode: "store", desired: null, unreadable: 2, bundledInSet: [] });
+      expect(body.install).toMatchObject({
+        mode: "store",
+        desired: null,
+        unreadable: 2,
+        bundledInSet: [],
+        notLoaded: [],
+      });
     } finally {
+      recordNotLoaded(notLoaded, null);
       installStore.versions.length = 0;
       installStore.damaged.clear();
       forgetProviderInstallConfig();
@@ -444,11 +540,12 @@ describe("GET /api/admin/providers", () => {
     }
   });
 
-  test("the body holds nothing a package's files state beyond its lock entry, and no refusal sentence", async () => {
-    const text = await (await GET(request())).text();
-    expect(text).not.toContain(MANIFEST_CANARY);
-    expect(text).not.toContain(THROWN_CANARY);
-    // The refusals' sentences (`<code>: <name> <version>: <why>`) are never answered.
+  test("the body holds nothing a package's files state beyond its lock entry, and a refusal's sentence only of a package not loaded", async () => {
+    const body = await (await GET(request())).text();
+    expect(body).not.toContain(MANIFEST_CANARY);
+    expect(body).not.toContain(THROWN_CANARY);
+    // The refusals' sentences (`<code>: <name> <version>: <why>`) are Studio's own and stand in `notLoaded` alone.
+    const text = JSON.stringify(JSON.parse(body), (key, value) => (key === "notLoaded" ? undefined : value));
     expect(text).not.toContain("PROVIDER_ID_COLLISION: ");
     expect(text).not.toContain("its entry threw");
   });

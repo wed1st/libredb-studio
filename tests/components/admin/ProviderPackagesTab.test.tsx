@@ -71,7 +71,7 @@ describe("ProviderPackagesTab", () => {
     const body: ProviderPackagesResponse = {
       packages: [ADMITTED, REFUSED_AT_LOCK],
       choice: { source: "none" },
-      install: { mode: "off", unavailable: "install-switch-off" },
+      install: { mode: "off", unavailable: "install-switch-off", notLoaded: [] },
     };
     const fetchMock = mockGlobalFetch({ "/api/admin/providers": { json: body } });
     const { findAllByTestId, getByTestId } = await renderTab();
@@ -124,7 +124,7 @@ describe("ProviderPackagesTab", () => {
         json: {
           packages: [ADMITTED, unused, REFUSED_AT_LOCK],
           choice: { source: "variable", types: ["acme"], unknown: [] },
-          install: { mode: "off", unavailable: "install-switch-off" },
+          install: { mode: "off", unavailable: "install-switch-off", notLoaded: [] },
         } satisfies ProviderPackagesResponse,
       },
     });
@@ -156,7 +156,7 @@ describe("ProviderPackagesTab", () => {
     const body: ProviderPackagesResponse = {
       packages: [ADMITTED, reserved],
       choice: { source: "none" },
-      install: { mode: "off", unavailable: "install-switch-off" },
+      install: { mode: "off", unavailable: "install-switch-off", notLoaded: [] },
     };
     mockGlobalFetch({ "/api/admin/providers": { json: body } });
     const { findAllByTestId, getAllByTestId } = await renderTab();
@@ -211,7 +211,7 @@ describe("ProviderPackagesTab", () => {
         json: {
           packages: [ADMITTED, REFUSED_AT_LOCK],
           choice: { source: "none" },
-          install: { mode: "off", unavailable: "install-switch-off" },
+          install: { mode: "off", unavailable: "install-switch-off", notLoaded: [] },
         },
       },
     });
@@ -233,6 +233,7 @@ describe("ProviderPackagesTab", () => {
           failure: null,
           desiredIsEmpty: false,
           bundledInSet: [],
+          notLoaded: [],
         },
       };
       stub.route("GET /api/admin/providers", () => jsonResponse(200, body));
@@ -255,7 +256,7 @@ describe("ProviderPackagesTab", () => {
     const body: ProviderPackagesResponse = {
       packages: [ADMITTED],
       choice: { source: "none" },
-      install: { mode: "off", unavailable: "install-governance" },
+      install: { mode: "off", unavailable: "install-governance", notLoaded: [] },
     };
     mockGlobalFetch({ "/api/admin/providers": { json: body } });
     const { findByTestId, queryByRole } = await renderTab();
@@ -281,6 +282,7 @@ describe("ProviderPackagesTab", () => {
           failure: null,
           desiredIsEmpty: false,
           bundledInSet: [],
+          notLoaded: [],
         },
       };
       stub.route("GET /api/admin/providers", () => jsonResponse(200, body));
@@ -315,6 +317,7 @@ describe("ProviderPackagesTab", () => {
           failure: null,
           desiredIsEmpty: false,
           bundledInSet: [],
+          notLoaded: [],
         },
       };
       const bundled = {

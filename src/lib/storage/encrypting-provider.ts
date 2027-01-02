@@ -12,10 +12,12 @@ import type {
   AccountWriteOptions,
   CredentialEnvelopeState,
   DeploymentMetaInitResult,
+  KeptPackage,
   LegacyUserConfigRow,
   OwnerClaimOffer,
   OwnerClaimRefusal,
   OwnerRowsMove,
+  PackageKey,
   OmittedSecret,
   OwnerRowsMoveResult,
   RefusedConnection,
@@ -462,8 +464,13 @@ class CredentialEncryptingProvider implements SealedStorageProvider {
     return this.inner.readProviderSetVersion(version);
   }
 
-  writeProviderPlan(plan: StoredProviderPlan, purgeExpiredBefore: string): Promise<void> {
-    return this.inner.writeProviderPlan(plan, purgeExpiredBefore);
+  writeProviderPlan(
+    plan: StoredProviderPlan,
+    purgeExpiredBefore: string,
+    kept: readonly KeptPackage[],
+    unproven?: string,
+  ): Promise<void> {
+    return this.inner.writeProviderPlan(plan, purgeExpiredBefore, kept, unproven);
   }
 
   readProviderPlan(id: string): Promise<StoredProviderPlan | null> {
@@ -476,6 +483,14 @@ class CredentialEncryptingProvider implements SealedStorageProvider {
 
   saveProviderSet(save: ProviderSetSave): Promise<ProviderSetVersion> {
     return this.inner.saveProviderSet(save);
+  }
+
+  readKeptPackages(wanted: readonly PackageKey[]): Promise<KeptPackage[]> {
+    return this.inner.readKeptPackages(wanted);
+  }
+
+  keepPackages(rows: readonly KeptPackage[], unproven?: string): Promise<void> {
+    return this.inner.keepPackages(rows, unproven);
   }
 
   readProviderSetHistory(limit: number): Promise<ProviderSetHistoryRow[]> {

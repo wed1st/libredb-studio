@@ -31,6 +31,7 @@ import {
   shippedInReport,
   trialReport,
 } from "../../helpers/provider-install-screen";
+import { handedPack, keptCatalogRow, keptRow, packed, packOf, pinOf, writeKept } from "../../helpers/kept-packages";
 import { removeScratch, scratchDirectory } from "../../helpers/provider-artifacts";
 
 const harness = mockScreenRoute();
@@ -54,7 +55,6 @@ beforeEach(() => {
   fake = screenDependencies(store);
   harness.deps = fake.deps;
   directory = fs.mkdtempSync(path.join(scratch, "install-"));
-  fs.mkdirSync(path.join(directory, "studio-0"));
   recordProviderInstallConfig({ directory, grantsFile: null, installer: "/opt/i.mjs", bundledDirectory: "/app/p" });
 });
 
@@ -411,7 +411,9 @@ describe("an install plan", () => {
       },
     };
     const first = POST(post({ action: "install", name: ACME, version: "2.0.0" }));
-    while (!fs.readdirSync(path.join(directory, "studio-0")).some((name) => name.startsWith(".plan-"))) {
+    const isTried = () =>
+      fs.readdirSync(directory, { recursive: true }).some((name) => String(name).includes(".plan-"));
+    while (!isTried()) {
       await Bun.sleep(5);
     }
     const second = await POST(post({ action: "install", name: ACME, version: "2.0.0" }));
@@ -421,7 +423,9 @@ describe("an install plan", () => {
   });
 
   test("refusals before any trial carry their status and reason, and run no trial", async () => {
-    store.versions.push(setVersion(1, [{ name: REDIS, version: "0.1.4", integrity: integrity("R") }]));
+    const pin = pinOf(REDIS, "0.1.4");
+    store.versions.push(setVersion(1, [{ name: REDIS, version: "0.1.4", integrity: pin.integrity }]));
+    await store.keepPackages([keptCatalogRow("1.3.1"), keptRow(REDIS, "0.1.4")]);
     const cases: [unknown, number, string][] = [
       ["{", 400, "invalid-body"],
       [{ action: "install", name: ACME }, 400, "invalid-body"],
@@ -591,7 +595,7 @@ describe("no path reaches a body", () => {
     expect(text).not.toContain("/app/p");
     // The subject is a path the platform joined, so its separator is the platform's.
     expect(body.report.refusals[0].subject).toMatch(
-      /^<install directory>[\\/]studio-0[\\/]\.plan-[^\\/]+[\\/]set[\\/]@libredb[\\/]provider-acme$/,
+      /^<install directory>[\\/]studio-0[\\/][0-9a-f]{16}[\\/]\.plan-[^\\/]+[\\/]set[\\/]@libredb[\\/]provider-acme$/,
     );
     expect(body.report.refusals[0].sentence).toContain("the bundled copy at <bundled directory>/acme is older");
   });
@@ -602,6 +606,9 @@ describe("no path reaches a body", () => {
         ...catalogReport(),
         outcome: "registry-failed",
         catalog: null,
+        date: null,
+        from: null,
+        problem: { registry: "registry.npmjs.org", kind: "no-answer", answer: null },
         rows: [],
         refusals: [{ rule: "install-registry", subject: `${directory}/x`, sentence: `cannot write ${directory}/x` }],
       },
@@ -669,6 +676,196 @@ describe("a removal plan", () => {
     store.versions.push(setVersion(1, [{ name: ACME, version: "0.0.1", integrity: integrity("A") }]));
     const body = await (await POST(post({ action: "remove", name: ACME }))).json();
     expect(body.removal).toEqual({ enginesKnown: false, engines: [], stored: [], unreadable: [], seeded: [] });
+  });
+});
+
+describe("the packages the store keeps", () => {
+  const AT = "2026-12-15T10:00:00.000Z";
+  const PINNED_ACME = pinOf(ACME, "2.0.0");
+  const PINNED_REDIS = pinOf(REDIS, "0.1.1");
+  const plain = ({ name, version, integrity: held }: typeof PINNED_ACME) => ({ name, version, integrity: held });
+  /** The pack each run was handed, in order. */
+  let packs: ReturnType<typeof handedPack>[];
+  /** What the trial writes as the pack of all it used; null for a trial whose packages were all handed over. */
+  let written: ReturnType<typeof packOf> | null;
+
+  beforeEach(() => {
+    packs = [];
+    written = null;
+    fake.script.catalog = () => {
+      const report = catalogReport();
+      const rows = report.rows as { name: string; version: string; row: { integrity: string } }[];
+      for (const row of rows) row.row.integrity = pinOf(row.name, row.version).integrity;
+      return { report };
+    };
+    const { runInstaller } = fake.deps;
+    harness.deps = {
+      ...fake.deps,
+      runInstaller: async (request) => {
+        packs.push(handedPack(request));
+        if (request.command === "install" && written !== null) writeKept(request, written);
+        return runInstaller(request);
+      },
+    };
+  });
+
+  /** The registry does not answer: the one catalog run reports so, beside the catalog of `from`. */
+  function closeRegistry(from: "kept" | "studio", date: string | null = "2026-12-10T08:30:00.000Z") {
+    const answers = fake.script.catalog;
+    const subject = "https://registry.npmjs.org/@libredb%2Fprovider-catalog";
+    const refusals = [{ rule: "install-registry", subject, sentence: "the connection was reset" }];
+    const problem = { registry: "registry.npmjs.org", kind: "no-answer", answer: null };
+    fake.script.catalog = () => ({
+      report: { ...(answers().report as object), outcome: "registry-failed", from, date, problem, refusals },
+      run: { code: 3 },
+    });
+  }
+
+  /** From here on the registry's newest catalog is refused. */
+  function refuseCatalog(from: "kept" | "studio", date: string | null = "2026-12-10T08:30:00.000Z") {
+    const answers = fake.script.catalog;
+    const refusals = [{ rule: "install-provenance", subject: "the catalog", sentence: "it is not proven" }];
+    const problem = { registry: "registry.npmjs.org", kind: "refused", answer: null };
+    fake.script.catalog = () => ({
+      report: { ...(answers().report as object), outcome: "refused", from, date, problem, refusals },
+      run: { code: 1 },
+    });
+  }
+
+  const keptIds = () => [...store.kept.keys()].sort();
+
+  test("go in with the plan that used them, and a refused trial keeps none", async () => {
+    written = packOf("1.3.1", [packed(ACME, "2.0.0")]);
+    const res = await POST(post({ action: "install", name: ACME, version: "2.0.0" }));
+    expect([res.status, (await res.json()).catalogKept]).toEqual([201, null]);
+    expect([...store.kept.values()]).toEqual([
+      keptCatalogRow("1.3.1", { keptAt: AT }),
+      keptRow(ACME, "2.0.0", { keptAt: AT, engines: expect.any(String) }),
+    ]);
+    store.kept.clear();
+    fake.script.trial = (setFile) => ({
+      report: trialReport(setFile, { rule: "install-native", subject: `${ACME}@2.0.0`, sentence: "it is native" }),
+    });
+    expect((await POST(post({ action: "install", name: ACME, version: "2.0.0" }))).status).toBe(201);
+    expect(keptIds()).toEqual([]);
+  });
+
+  test("a package Studio ships is in the set tried and not among the ones looked for", async () => {
+    store.versions.push(setVersion(1, [POSTGRES, plain(PINNED_REDIS)]));
+    // Its row is there and holds another archive than the set pins, which would be named if it were looked for.
+    await store.keepPackages([
+      keptCatalogRow("1.3.1"),
+      keptRow(REDIS, "0.1.1"),
+      keptRow(POSTGRES.name, POSTGRES.version),
+    ]);
+    written = packOf("1.3.1", [packed(ACME, "2.0.0"), packed(REDIS, "0.1.1")]);
+    const { trial } = fake.script;
+    fake.script.trial = (setFile) => {
+      const { report } = trial(setFile) as { report: ReturnType<typeof trialReport> };
+      return { report: shippedInReport(report, POSTGRES.name, "1.0.0") };
+    };
+    const warn = spyOn(logger, "warn").mockImplementation(() => {});
+    expect((await POST(post({ action: "install", name: ACME, version: "2.0.0" }))).status).toBe(201);
+    // A package the plan adds has no row yet, and no line calls it missing.
+    expect(warn.mock.calls).toEqual([]);
+    warn.mockRestore();
+    expect(packs.at(-1)).toEqual(packOf("1.3.1", [packed(REDIS, "0.1.1")]));
+  });
+
+  test("the packages the set holds are no change while they are kept whole, and a plan once one is not", async () => {
+    const again = { action: "install", name: ACME, version: "2.0.0" };
+    const changed = "A kept provider package is missing or changed, so it is downloaded again";
+    store.versions.push(setVersion(1, [plain(PINNED_ACME), plain(PINNED_REDIS)]));
+    await store.keepPackages([keptCatalogRow("1.3.1"), keptRow(ACME, "2.0.0"), keptRow(REDIS, "0.1.1")]);
+    const whole = await POST(post(again));
+    expect([whole.status, (await whole.json()).reason]).toEqual([409, "no-change"]);
+    const row = `${ACME}@2.0.0`;
+    written = packOf("1.3.1", [packed(ACME, "2.0.0"), packed(REDIS, "0.1.1")]);
+    const warn = spyOn(logger, "warn").mockImplementation(() => {});
+    for (const damage of [
+      () => store.kept.delete(row),
+      () => store.kept.set(row, keptRow(ACME, "2.0.0", { archive: "AAAA" })),
+    ]) {
+      damage();
+      // oxlint-disable-next-line no-await-in-loop -- one trial runs at a time.
+      const res = await POST(post(again));
+      // oxlint-disable-next-line no-await-in-loop -- as above.
+      const { plan } = await res.json();
+      expect([res.status, plan.action, plan.subject, plan.baseVersion]).toEqual([201, "install", row, 1]);
+      expect(store.kept.get(row)).toEqual(keptRow(ACME, "2.0.0", { keptAt: AT, engines: expect.any(String) }));
+      // oxlint-disable-next-line no-await-in-loop -- as above.
+      expect((await store.applyProviderPlan({ id: plan.id, author: "admin", now: AT })).version).toBeGreaterThan(1);
+      store.versions.length = 1;
+    }
+    expect(warn.mock.calls).toEqual([[changed, { route: "provider-install", packages: [row] }]]);
+    warn.mockRestore();
+  });
+
+  test("a package Studio ships is not kept, and a set that holds one is no change all the same", async () => {
+    store.versions.push(setVersion(1, [plain(PINNED_ACME), POSTGRES]));
+    await store.keepPackages([keptCatalogRow("1.3.1"), keptRow(ACME, "2.0.0")]);
+    const res = await POST(post({ action: "install", name: ACME, version: "2.0.0" }));
+    expect([res.status, (await res.json()).reason]).toEqual([409, "no-change"]);
+  });
+
+  test("a plan over a kept catalog that did not prove puts the one its trial read in its place", async () => {
+    store.versions.push(setVersion(1, [plain(PINNED_REDIS)]));
+    // The page read the catalog before the row was changed, so no later read looks at it for five minutes.
+    expect((await POST(post({ action: "install", name: ACME, version: "2.0.0" }))).status).toBe(201);
+    await store.keepPackages([keptCatalogRow("9.9.9"), keptRow(REDIS, "0.1.1")]);
+    written = packOf("1.3.1", [packed(ACME, "2.0.0"), packed(REDIS, "0.1.1")]);
+    expect((await POST(post({ action: "install", name: ACME, version: "2.0.0" }))).status).toBe(201);
+    expect(keptIds().filter((id) => id.startsWith("@libredb/provider-catalog"))).toEqual([
+      "@libredb/provider-catalog@1.3.1",
+    ]);
+  });
+
+  test("a revert and a removal go on with the catalog there is while the registry does not answer or its catalog is refused, by one catalog run, and say of which day", async () => {
+    store.versions.push(setVersion(1, [plain(PINNED_REDIS)]));
+    store.versions.push(setVersion(2, [plain(PINNED_ACME), plain(PINNED_REDIS)]));
+    await store.keepPackages([keptCatalogRow("1.3.1"), keptRow(ACME, "2.0.0"), keptRow(REDIS, "0.1.1")]);
+    const answers = fake.script.catalog;
+    for (const [from, date, without, kind] of [
+      ["kept", "2026-12-10T08:30:00.000Z", closeRegistry, "no-answer"],
+      ["studio", null, closeRegistry, "no-answer"],
+      ["kept", "2026-12-10T08:30:00.000Z", refuseCatalog, "refused"],
+    ] as const) {
+      fake.script.catalog = answers;
+      without(from, date);
+      for (const body of [
+        { action: "revert", toVersion: 1 },
+        { action: "remove", name: ACME },
+      ]) {
+        fake.requests.length = 0;
+        // oxlint-disable-next-line no-await-in-loop -- one trial runs at a time.
+        const res = await POST(post(body));
+        // oxlint-disable-next-line no-await-in-loop -- as above.
+        const { catalogKept } = await res.json();
+        expect([res.status, catalogKept]).toEqual([
+          201,
+          { registry: "registry.npmjs.org", kind, answer: null, version: "1.3.1", date },
+        ]);
+        expect(packs.at(-1)).toEqual(packOf("1.3.1", [packed(REDIS, "0.1.1")]));
+        expect(fake.requests.map(({ command }) => command)).toEqual(["catalog", "install"]);
+      }
+    }
+  });
+
+  test("an install needs the registry's own catalog, whether it did not answer or its catalog is refused", async () => {
+    store.versions.push(setVersion(1, [plain(PINNED_REDIS)]));
+    store.versions.push(setVersion(2, [plain(PINNED_ACME), plain(PINNED_REDIS)]));
+    const answers = fake.script.catalog;
+    closeRegistry("kept");
+    const answerOf = async (body: unknown) => (await POST(post(body))).json();
+    expect(await answerOf({ action: "install", name: REDIS, version: "0.1.4" })).toEqual({
+      error: "The installer could not read the provider catalog.",
+      reason: "catalog-registry-failed",
+      refusals: [expect.objectContaining({ rule: "install-registry", sentence: "the connection was reset" })],
+    });
+    fake.script.catalog = answers;
+    refuseCatalog("kept");
+    expect((await answerOf({ action: "install", name: REDIS, version: "0.1.4" })).reason).toBe("catalog-refused");
+    expect(fake.requests.every(({ command }) => command === "catalog")).toBe(true);
   });
 });
 

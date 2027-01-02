@@ -12,7 +12,7 @@ import { catalog, doc, type Doc, type DocCollection, type Store, type Transactio
 import type { AccountRow } from "./account-row";
 import type { OwnerClaimRow } from "./owner-claim-row";
 import type { PasskeyRow } from "./passkey-row";
-import type { ProviderPlanRow, ProviderSetVersionRow, ReplicaRow } from "./provider-set-row";
+import type { KeptPackageRow, ProviderPlanRow, ProviderSetVersionRow, ReplicaRow } from "./provider-set-row";
 import type { SettingsVersionRow } from "./types";
 
 type Column<Row> = keyof Row & string;
@@ -186,6 +186,11 @@ export const PROVIDER_REPLICAS = new DocumentTable<ReplicaRow>("provider_replica
   nullable: ["running_version", "running_digest", "detail"],
 });
 
+export const PROVIDER_PACKAGES = new DocumentTable<KeptPackageRow>("provider_packages", {
+  key: ["name", "version"],
+  nullable: ["proof"],
+});
+
 /** An earlier key moves to one subject, and a subject takes one earlier key. */
 export const OWNER_CLAIMS = new DocumentTable<OwnerClaimRow>("storage_owner_claims", {
   key: ["legacy_key", "subject"],
@@ -211,6 +216,7 @@ export const STORE_TABLES = [
   PROVIDER_SET_VERSIONS,
   PROVIDER_SET_PLANS,
   PROVIDER_REPLICAS,
+  PROVIDER_PACKAGES,
   OWNER_CLAIMS,
   SETTINGS_VERSIONS,
   SETTINGS_SECRETS,

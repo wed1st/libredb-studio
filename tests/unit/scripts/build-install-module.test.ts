@@ -1,13 +1,14 @@
 /**
  * The installer's module (scripts/build-install-module.mjs): the provider installer (scripts/providers-install.ts)
- * built into one Node.js ES module that imports only `node:` built-ins, bundles only acorn and the four `@sigstore`
- * packages, carries each one's license text in its leading comment (the vendored text for `@sigstore/verify`, which
+ * built into one Node.js ES module that imports only `node:` built-ins, bundles only acorn, the four `@sigstore`
+ * packages and the provider catalog Studio comes with, carries each one's license text in its leading comment (the vendored text for `@sigstore/verify`, which
  * publishes no license file), exports `main`, `catalog` and `USAGE` alone, runs nothing when it is imported, and run as a
  * program runs `install` or `catalog` with the arguments after it.
  *
  * Each case builds into its own temporary directory with the function the build runs, never into the repository's
- * dist/. The Node.js cases spawn the node on PATH synchronously, with a bounded heap and a timeout. No case reaches the
- * registry: a run that would fetch is tests/unit/scripts/providers-install.test.ts's, over recorded responses.
+ * dist/. The Node.js cases spawn the node on PATH, with a bounded heap and a timeout. No case reaches the registry: a run
+ * that would fetch is tests/unit/scripts/providers-install.test.ts's, over recorded responses. One case installs from a
+ * pack of recorded packages without the network, beside the admission module the build puts next to this one.
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
@@ -15,14 +16,20 @@ import * as fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { moduleSpecifiers } from "../../../scripts/check-lib-load.mjs";
+import { REFUSED_LOOPBACK_PORT } from "@libredb/provider-sdk/testing";
+import { packText } from "@/lib/provider-install/pack";
+import { buildAdmitModule } from "../../../scripts/build-admit-module.mjs";
 import {
   buildInstallModule,
   INSTALL_BUNDLED_PACKAGES,
+  OWN_STUDIO_MODULE,
   VENDORED_LICENSES,
   vendoredLicenseFile,
 } from "../../../scripts/build-install-module.mjs";
+import { ownStudio } from "../../../scripts/own-studio.mjs";
 import { USAGE } from "../../../scripts/providers-install";
-import { removeScratch, scratchDirectory } from "../../helpers/provider-artifacts";
+import { removeScratch, scratchDirectory, writeLock } from "../../helpers/provider-artifacts";
+import { FIXTURES, integrityOf, RECORDED_CATALOG } from "../../helpers/provider-install-registry";
 
 const REPOSITORY_ROOT = path.resolve(import.meta.dir, "..", "..", "..");
 const scratch = fs.realpathSync.native(scratchDirectory("libredb-build-install-module-"));
@@ -94,6 +101,39 @@ describe("the installer's module", () => {
       expect([name, comment.includes(`${name} ${version}:\n\n${notice.trimEnd()}\n`)]).toEqual([name, true]);
     }
     expect(fs.readdirSync(path.join(REPOSITORY_ROOT, "node_modules", "@sigstore", "verify"))).not.toContain("LICENSE");
+  });
+
+  test("the built module holds this Studio's version, its provider SDK's and the catalog it is pinned to, as scripts/own-studio.mjs reads them", async () => {
+    const own = ownStudio(REPOSITORY_ROOT);
+    const { outfile } = await buildInstallModule({
+      root: REPOSITORY_ROOT,
+      outfile: path.join(scratch, "own", "own.mjs"),
+      entry: `export { default as own } from "${OWN_STUDIO_MODULE}";\n`,
+    });
+    expect((await import(pathToFileURL(outfile).href)).own).toEqual(own);
+    const text = fs.readFileSync(built.outfile, "utf8");
+    expect(built.packages).toContain("@libredb/provider-catalog");
+    expect(text).toContain(own.catalog.integrity);
+  });
+
+  test("the build fails where the installed catalog is not the pinned one, and writes nothing", async () => {
+    const root = plantedRoot("other-catalog", "@libredb/provider-catalog", {
+      "package.json": JSON.stringify({ version: "1.1.0" }),
+    });
+    fs.writeFileSync(
+      path.join(root, "package.json"),
+      JSON.stringify({
+        version: "9.0.0",
+        dependencies: { "@libredb/provider-sdk": "0.23.0" },
+        devDependencies: { "@libredb/provider-catalog": "1.2.0" },
+      }),
+    );
+    const outfile = path.join(scratch, "other-catalog-out", "out.mjs");
+    const entry = `export { default as own } from "${OWN_STUDIO_MODULE}";\n`;
+    await expect(buildInstallModule({ root, outfile, entry })).rejects.toThrow(
+      "@libredb/provider-catalog 1.1.0 is installed and package.json pins 1.2.0: run bun install",
+    );
+    expect(fs.existsSync(outfile)).toBe(false);
   });
 
   test("the vendored license of @sigstore/verify names its source and is its repository's Apache-2.0 text, byte for byte", () => {
@@ -229,6 +269,108 @@ describe("the installer's module", () => {
       err: [
         "providers:install: LIBREDB_BUNDLED_PROVIDERS_DIR does not name an absolute directory; it names Studio's bundled providers directory, which the installed packages are checked against",
       ],
+    });
+  }, 60_000);
+
+  test("run as a program with --from and --offline, the module proves the pack and installs its package", async () => {
+    await buildAdmitModule({
+      root: REPOSITORY_ROOT,
+      outfile: path.join(path.dirname(built.outfile), "providers-admit.mjs"),
+    });
+    const redis = fs.readFileSync(path.join(FIXTURES, "provider-redis-0.1.4.tgz"));
+    const name = "@libredb/provider-redis";
+    const { version, integrity, tarball, attestations } = RECORDED_CATALOG;
+    const archive = (bytes: Uint8Array) => Buffer.from(bytes).toString("base64");
+    const pack = path.join(scratch, "pack.json");
+    const proof = JSON.parse(new TextDecoder().decode(attestations));
+    const packages = [{ name, version: "0.1.4", integrity: integrityOf(redis), archive: archive(redis) }];
+    fs.writeFileSync(pack, packText({ catalog: { version, integrity, archive: archive(tarball), proof }, packages }));
+    const set = path.join(scratch, "pack-set.json");
+    fs.writeFileSync(
+      set,
+      JSON.stringify({
+        schema: "libredb.provider-set/1",
+        catalog: { version, integrity },
+        packages: [{ name, version: "0.1.4", integrity: integrityOf(redis) }],
+      }),
+    );
+    const bundled = path.join(scratch, "bundled");
+    fs.mkdirSync(bundled);
+    writeLock(bundled, []);
+    const out = path.join(scratch, "from-pack");
+    const argv = ["install", "--set", set, "--out", out, "--from", pack, "--offline"];
+    const run = spawnSync("node", ["--max-old-space-size=256", built.outfile, ...argv], {
+      encoding: "utf8",
+      timeout: 60_000,
+      env: {
+        ...process.env,
+        LIBREDB_BUNDLED_PROVIDERS_DIR: bundled,
+        NODE_USE_ENV_PROXY: "1",
+        HTTPS_PROXY: `http://127.0.0.1:${REFUSED_LOOPBACK_PORT}`,
+      },
+    });
+    if (run.error) throw run.error;
+    // The child admission logs on the same standard error, so the run's own lines are read from standard output.
+    expect([run.status, run.stdout]).toEqual([
+      0,
+      expect.stringContaining(`\nWrote ${out}\n${name} 0.1.4 ${integrityOf(redis)}\n`),
+    ]);
+    expect(fs.readdirSync(out).sort()).toEqual(["@libredb", "providers.lock.json"]);
+  }, 90_000);
+
+  test("run as a program without a pack or a registry, catalog lists the catalog built into the module and exits 3", () => {
+    const bundled = path.join(scratch, "catalog-bundled");
+    fs.mkdirSync(bundled);
+    writeLock(bundled, []);
+    const report = path.join(scratch, "own-catalog-report.json");
+    const run = spawnSync("node", ["--max-old-space-size=256", built.outfile, "catalog", "--report", report], {
+      encoding: "utf8",
+      timeout: 30_000,
+      env: {
+        ...process.env,
+        LIBREDB_BUNDLED_PROVIDERS_DIR: bundled,
+        NODE_USE_ENV_PROXY: "1",
+        HTTPS_PROXY: `http://127.0.0.1:${REFUSED_LOOPBACK_PORT}`,
+      },
+    });
+    if (run.error) throw run.error;
+    const { catalog } = ownStudio(REPOSITORY_ROOT);
+    const listed = JSON.parse(catalog.files["catalog.json"]) as { packages: Record<string, Record<string, unknown>> };
+    const read = JSON.parse(fs.readFileSync(report, "utf8"));
+    expect([run.status, read.outcome, read.from, read.catalog.version]).toEqual([
+      3,
+      "registry-failed",
+      "studio",
+      catalog.version,
+    ]);
+    expect(read.rows).toHaveLength(Object.values(listed.packages).flatMap(Object.keys).length);
+  }, 60_000);
+
+  test("under Node.js too, a registry body that stops in the middle is a failed read once its signal is aborted", async () => {
+    const source = JSON.stringify(path.join(REPOSITORY_ROOT, "scripts", "providers-install.ts"));
+    const { outfile } = await buildInstallModule({
+      root: REPOSITORY_ROOT,
+      outfile: path.join(scratch, "fetch", "registry-fetch.mjs"),
+      entry: `export { registryFetch } from ${source};\n`,
+    });
+    const run = runNode(`
+      import http from "node:http";
+      const { registryFetch } = await import(${JSON.stringify(pathToFileURL(outfile).href)});
+      const server = http.createServer((request, response) => {
+        response.writeHead(200, { "content-length": "100" });
+        response.write("half");
+      });
+      await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const url = "http://127.0.0.1:" + server.address().port + "/";
+      const error = await registryFetch(url, 100, AbortSignal.timeout(300)).catch((thrown) => thrown);
+      console.log(error.constructor.name, error.message.replace(url, "<url>"));
+      server.closeAllConnections();
+      server.close();
+    `);
+    expect(run).toEqual({
+      status: 0,
+      out: ["RegistryReadError <url>: The operation was aborted due to timeout"],
+      err: [],
     });
   }, 60_000);
 });

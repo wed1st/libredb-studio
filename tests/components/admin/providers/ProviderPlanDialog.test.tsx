@@ -55,6 +55,24 @@ describe("ProviderPlanDialog", () => {
     await waitFor(() => expect(props.onApply).toHaveBeenCalledTimes(1));
   });
 
+  test("says when the plan was made while the registry did not answer, and with the catalog of which day", () => {
+    const said = (date: string | null, kind: "no-answer" | "refused" = "no-answer") => {
+      const catalogKept = { registry: "registry.npmjs.org", kind, answer: null, version: "1.3.1", date };
+      const text = renderDialog(planAnswer({ catalogKept })).getByRole("dialog").textContent;
+      cleanup();
+      return text;
+    };
+    expect(renderDialog(planAnswer()).getByRole("dialog").textContent).not.toContain("did not answer");
+    cleanup();
+    expect(said("2026-12-10T08:30:00.000Z")).toContain(
+      "registry.npmjs.org did not answer. Studio works with the provider catalog of 10 December 2026 that it has. A package withdrawn since then is not known here.",
+    );
+    expect(said(null, "refused")).toContain(
+      "This Studio does not accept the provider catalog of registry.npmjs.org. Studio works with",
+    );
+    expect(said(null)).toContain("Studio works with the provider catalog 1.3.1 that it has.");
+  });
+
   /** The package of the set Studio ships, as the trial states it. */
   const SHIPPED = {
     ...planAnswer().report.packages[0]!,

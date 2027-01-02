@@ -2,12 +2,16 @@ import { NextResponse } from "next/server";
 import { governanceEnabled } from "@/lib/governance/config";
 import {
   READINESS_BY_FRESHNESS,
+  READINESS_PROVIDERS_MISSING,
   READINESS_WITHOUT_GOVERNANCE,
   type ReadinessBodySchema,
   SUPPORTED_CONTRACT_VERSIONS,
 } from "@/lib/governance/contract";
 import { governanceFreshness } from "@/lib/governance/freshness";
 import { governanceState } from "@/lib/governance/state";
+import { engineChoice, wantsPackage } from "@/lib/provider-host/engine-choice";
+import { notLoadedPackages, notLoadedProblem } from "@/lib/provider-host/not-loaded";
+import { providerInstallOutcome } from "@/lib/provider-install/install-outcome";
 import type { z } from "zod";
 
 /**
@@ -23,10 +27,23 @@ export const dynamic = "force-dynamic";
 const NO_STORE = { "Cache-Control": "no-store" } as const;
 
 /**
+ * Whether this process is without an installed provider package somebody wants: the set as a whole could not be installed,
+ * the file that names what was left out cannot be read, or a package that is not loaded has an engine in use.
+ */
+function arePackagesMissing(): boolean {
+  if (notLoadedProblem() !== null || (providerInstallOutcome()?.failure ?? null) !== null) return true;
+  const choice = engineChoice();
+  return notLoadedPackages().some(
+    ({ name, engines }) => choice === null || wantsPackage(choice, { name, engines: engines.map(({ id }) => id) }),
+  );
+}
+
+/**
  * GET /api/ready: readiness (docs/GOVERNANCE.md#freshness-and-readiness). Liveness stays on `/api/db/health`.
  *
  * Public, because an orchestrator's probe carries no session. It reads the in-process governance state only and
- * touches no user database. Without governance it answers 200 `ready`. Under governance it answers the freshness
+ * touches no user database. Without governance it answers 200 `ready`, or 200 `degraded` while an installed provider
+ * package is not loaded (`arePackagesMissing`). Under governance it answers the freshness
  * state: 200 `ok`, 200 `degraded` for a degraded and for an unavailable snapshot so that an administrator can still
  * reach the status page, and 503 `loading`, `misconfigured` or `incompatible`, the last two with a `detail` that names
  * the object or privilege, or both version sets.
@@ -38,11 +55,9 @@ const NO_STORE = { "Cache-Control": "no-store" } as const;
  */
 export function GET() {
   if (!governanceEnabled()) {
-    const body: ReadinessBody = {
-      status: READINESS_WITHOUT_GOVERNANCE.status,
-      contract: { supported: [...SUPPORTED_CONTRACT_VERSIONS], active: null },
-    };
-    return NextResponse.json(body, { status: READINESS_WITHOUT_GOVERNANCE.httpStatus, headers: NO_STORE });
+    const { status, httpStatus } = arePackagesMissing() ? READINESS_PROVIDERS_MISSING : READINESS_WITHOUT_GOVERNANCE;
+    const body: ReadinessBody = { status, contract: { supported: [...SUPPORTED_CONTRACT_VERSIONS], active: null } };
+    return NextResponse.json(body, { status: httpStatus, headers: NO_STORE });
   }
   const freshness = governanceFreshness();
   const { snapshot, failure } = governanceState();

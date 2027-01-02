@@ -18,6 +18,8 @@ import {
   LOCK_ENGINE_CAP,
   LOCK_ENTRY_CAP,
   LOCK_FILE_NAME,
+  MISSING_FILE_NAME,
+  type LockEntry,
   LOCK_IMPORT_CAP,
 } from "@/lib/provider-host/providers-lock-format";
 import { readProvidersLock } from "@/lib/provider-host/providers-lock";
@@ -33,14 +35,20 @@ import {
 import { packageRow } from "../../helpers/package-catalog";
 import { describeIf } from "../../helpers/posix-tools";
 import { RESERVED_PACKAGES } from "../../helpers/reserved-packages";
-import { main, moduleImports, parsedModule, writeLockWithSources } from "../../../scripts/providers-lock";
+import {
+  dropLockEntries,
+  main,
+  moduleImports,
+  parsedModule,
+  writeLockWithSources,
+} from "../../../scripts/providers-lock";
 import { assertOwnExit } from "../../helpers/spawn-outcome";
 
 const REPOSITORY_ROOT = path.resolve(import.meta.dir, "..", "..", "..");
 const USAGE = [
   "Usage: libredb-studio providers lock --dir <absolute directory> [--grants <absolute file>] [--reserved-engines <absolute file>]",
-  "       libredb-studio providers install --set <absolute file> --out <absolute directory> [--grants <absolute file>] [--previous <absolute directory>] [--sigstore-trusted-root <absolute file>] [--owned-out] [--trial] [--report <absolute file>]",
-  "       libredb-studio providers catalog --report <absolute file> [--sigstore-trusted-root <absolute file>]",
+  "       libredb-studio providers install --set <absolute file> --out <absolute directory> [--grants <absolute file>] [--previous <absolute directory>] [--sigstore-trusted-root <absolute file>] [--owned-out] [--trial] [--each] [--report <absolute file>] [--from <absolute file>] [--offline] [--keep <absolute file>] [--registry-seconds <seconds>]",
+  "       libredb-studio providers catalog --report <absolute file> [--sigstore-trusted-root <absolute file>] [--from <absolute file>] [--offline] [--keep <absolute file>] [--registry-seconds <seconds>]",
   "       (in a checkout of Studio: bun run providers:lock -- with the lock's arguments, bun run providers:install -- with the install's, or bun run providers:catalog -- with the catalog's)",
 ].join("\n");
 const scratch = scratchDirectory("libredb-providers-lock-command-");
@@ -286,6 +294,20 @@ const FORMS_RECORD = [
 ];
 
 describe("the lock command", () => {
+  test("entries are taken out of a written lock without reading the packages again, and a name it does not hold is raised", () => {
+    const providers = freshProviders();
+    writeArtifact(providers, FOO);
+    writeArtifact(providers, BAR);
+    expect(captured(() => main(["--dir", providers])).code).toBe(0);
+    const entry = lockEntryOf(providers, FOO);
+    fs.rmSync(artifactDirectoryOf(providers, FOO), { recursive: true });
+    expect(dropLockEntries(providers, [BAR.name])).toBe(1);
+    const { entries } = JSON.parse(fs.readFileSync(path.join(providers, LOCK_FILE_NAME), "utf8"));
+    expect(entries.map(({ name, digest }: LockEntry) => [name, digest])).toEqual([[FOO.name, entry.digest]]);
+    expect(() => dropLockEntries(providers, [BAR.name])).toThrow(`holds no entry for ${BAR.name}`);
+    expect(dropLockEntries(providers, [FOO.name])).toBe(0);
+  });
+
   test("the lock the command writes is admitted unchanged, and a later edit to the artifact is refused", () => {
     const providers = freshProviders();
     writeArtifact(providers, FOO);
@@ -317,6 +339,21 @@ describe("the lock command", () => {
       ["@acme/bar", "verified"],
       ["acme-foo", "PROVIDER_DIGEST_MISMATCH digest-differs"],
     ]);
+  });
+
+  test("the command removes the file that says what an install left out, once its own lock is written", () => {
+    const providers = freshProviders();
+    writeArtifact(providers, FOO);
+    const missing = path.join(providers, MISSING_FILE_NAME);
+    fs.writeFileSync(missing, "{}");
+    fs.writeFileSync(path.join(providers, "stray"), "");
+    expect(captured(() => main(["--dir", providers])).code).toBe(1);
+    expect(fs.existsSync(missing)).toBe(true);
+    fs.rmSync(path.join(providers, "stray"));
+    const run = captured(() => main(["--dir", providers]));
+    expect([run.code, run.err]).toEqual([0, []]);
+    expect(run.out).toContain(`Removed ${missing}, which spoke of an earlier install`);
+    expect(fs.existsSync(missing)).toBe(false);
   });
 
   test("the command writes the same bytes for the same directory, entries by name and engines in order", () => {

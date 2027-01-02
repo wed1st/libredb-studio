@@ -9,7 +9,9 @@
 import { governanceEnabled } from "@/lib/governance/config";
 import { logger } from "@/lib/logger";
 import type { EngineChoice } from "@/lib/provider-host/engine-choice";
+import type { NotLoaded } from "@/lib/provider-host/not-loaded";
 import type { ProviderPackageState } from "@/lib/provider-host/package-states";
+import { publishedEngines } from "@/lib/provider-host/reserved-engines";
 import type { seedEngines } from "@/lib/seed/seed-engines";
 import { getStorageProviderType } from "@/lib/storage/provider-type";
 import {
@@ -21,17 +23,23 @@ import {
 import { engineNames } from "./engine-counts";
 import type { EngineConnections, EnginesAccess, EnginesAnswer, EngineRow, EngineVersion } from "./engines-answer-types";
 import {
+  type AwaitedPackage,
   type EngineNames,
   engineCopies,
   engineHistory,
   engineRows,
-  enginesOf,
   enginesRunning,
   type HistoryFacts,
+  type NextStart,
+  nextStart,
+  packagesNext,
   type ReadVersion,
   readVersion,
+  SAME_START,
 } from "./engines-view";
 import type { ScreenAnswer } from "./screen";
+import type { EngineEntry, ProviderSetPackage, SetVersionContent } from "./set";
+import { enginesOfPackages } from "./waiting";
 
 /** How many versions the page lists. */
 const HISTORY_LINES = 20;
@@ -43,8 +51,12 @@ export interface EnginesDependencies {
   /** What the start of this process decided. */
   readonly choice: () => EngineChoice;
   readonly packageStates: () => readonly ProviderPackageState[];
-  /** Whether the start of this process installed packages and failed. */
+  /** Whether a start installs the packages of the newest version from the store. */
+  readonly installsFromStore: () => boolean;
+  /** Whether the start of this process installed packages and failed as a whole. */
   readonly installFailed: () => boolean;
+  /** The installed packages this process did not load. */
+  readonly notLoaded: () => readonly NotLoaded[];
   /** The engines this process serves, and those on this server that are not in use, by id. */
   readonly served: () => ReadonlyMap<string, EngineNames>;
   readonly unused: () => ReadonlyMap<string, EngineNames>;
@@ -93,6 +105,8 @@ export interface VersionsReading {
 export interface EnginesReading extends VersionsReading {
   readonly choice: EngineChoice;
   readonly packages: readonly ProviderPackageState[];
+  /** What the next start has in their place. */
+  readonly next: NextStart;
   readonly rows: readonly EngineRow[];
   readonly connections: EngineConnections;
 }
@@ -131,6 +145,37 @@ const NO_VERSIONS: VersionsReading = { versions: [], areAll: true };
 const NO_CONNECTIONS: StoredConnectionEngines = { connections: [], unreadable: [] };
 const NO_SEEDS = { engines: [], unreadable: [] };
 
+/**
+ * The packages `content` installs that are not among `packages`, with their engines: not loaded where this process tried
+ * that version and waiting otherwise. Of one nobody knows an engine of, its own name stands for one.
+ */
+async function awaitedPackages(
+  store: ProviderSetStore,
+  { packages: wanted }: SetVersionContent,
+  packages: readonly ProviderPackageState[],
+  notLoaded: readonly NotLoaded[],
+): Promise<AwaitedPackage[]> {
+  const here = new Set(packages.map(({ name }) => name));
+  const missing = wanted.filter(({ name }) => !here.has(name));
+  const tried = new Map(notLoaded.map((pkg) => [`${pkg.name}@${pkg.version}`, pkg.engines]));
+  const triedOf = ({ name, version }: ProviderSetPackage) => tried.get(`${name}@${version}`);
+  const waiting = missing.filter((pkg) => triedOf(pkg) === undefined);
+  const enginesOfWaiting = await ofStore(() => enginesOfPackages(store, waiting));
+  return missing.map((pkg): AwaitedPackage => {
+    const { name } = pkg;
+    const all = triedOf(pkg) ?? enginesOfWaiting.get(name) ?? [];
+    const names = new Map(all.map((engine) => [engine.id, engine] as const));
+    const engines = names.size > 0 ? [...names.keys()] : [name];
+    return {
+      directory: "operator",
+      name,
+      engines,
+      names,
+      state: tried.has(`${name}@${pkg.version}`) ? "not-loaded" : "waiting",
+    };
+  });
+}
+
 /** Reads the packages, the newest versions and the connections, and works out the rows of the page. */
 export async function readEngines(store: ProviderSetStore | null, deps: EnginesDependencies): Promise<EnginesReading> {
   const [{ versions, areAll }, stored] = await ofStore(() =>
@@ -148,15 +193,22 @@ export async function readEngines(store: ProviderSetStore | null, deps: EnginesD
     unreadableSources: seeded.unreadable,
   };
   const packages = deps.packageStates();
+  const content = versions[0]?.content ?? null;
+  const next =
+    store === null || content === null || !deps.installsFromStore()
+      ? SAME_START
+      : nextStart(packages, content, await awaitedPackages(store, content, packages, deps.notLoaded()));
   const rows = engineRows({
     states: packages,
+    next,
+    notLoaded: deps.notLoaded(),
     served: deps.served(),
     unused: deps.unused(),
-    choice: versions[0]?.content?.choice ?? null,
+    choice: content?.choice ?? null,
     connected: new Set([...connections.stored, ...connections.seeded].map(({ engine }) => engine)),
     sampled: new Set(deps.sampled()),
   });
-  return { choice: deps.choice(), packages, versions, areAll, rows, connections };
+  return { choice: deps.choice(), packages, next, versions, areAll, rows, connections };
 }
 
 /** Whether a choice can be saved now, and what keeps one from being saved. */
@@ -190,11 +242,22 @@ async function followedVersions(
   return rows.flatMap((row) => (row === null ? [] : readVersion({ version: row.version, row })));
 }
 
+/** What `choice` has in use and no row explains, by the engines of a published package, or by the package. */
+function absentEngines(choice: readonly EngineEntry[], rows: readonly EngineRow[]): string[] {
+  const explained = new Set(rows.map((row) => row.package));
+  return choice
+    .filter((entry) => entry.inUse && !explained.has(entry.package))
+    .flatMap(({ package: name }) => {
+      const engines = publishedEngines(name);
+      return engines.length > 0 ? engines : [name];
+    });
+}
+
 /** The body of GET /api/admin/engines; an {@link EnginesStoreError} where the store does not answer. */
 export async function enginesBody(deps: EnginesDependencies): Promise<EnginesAnswer> {
   const store = await ofStore(deps.store);
   const reading = await readEngines(store, deps);
-  const { choice, packages, versions, rows, connections } = reading;
+  const { choice, packages, next, versions, rows, connections } = reading;
   const [newest] = versions;
   const access = accessOf(choice, newest);
   const isDecided = !access.writable && access.reason !== "choice-unreadable";
@@ -202,7 +265,7 @@ export async function enginesBody(deps: EnginesDependencies): Promise<EnginesAns
   const replicas = isListed ? await ofStore(() => store.listReplicas()) : [];
   const older = isListed ? await ofStore(() => followedVersions(store, replicas, versions)) : [];
   const history = await historyLines(store, reading, {
-    packages,
+    packages: packagesNext(packages, next),
     nameOf: engineNames(rows),
     running: enginesRunning(choice, packages),
   });
@@ -214,16 +277,26 @@ export async function enginesBody(deps: EnginesDependencies): Promise<EnginesAns
     newest: newest?.version ?? 0,
     saved: saved && { version: saved.version, author: saved.author, createdAt: saved.createdAt },
     rows,
-    absent: saved ? enginesOf(newest?.content?.choice ?? null, packages).absent : [],
+    absent: absentEngines(newest?.content?.choice ?? [], rows),
     unknownNames: choice.source === "variable" ? choice.unknown : [],
-    refusedNames: choice.source === "variable" ? choice.types.filter((id) => !served.has(id)) : [],
+    refusedNames:
+      choice.source === "variable"
+        ? [...choice.types.filter((id) => !served.has(id)), ...(choice.notLoaded ?? [])]
+        : [],
     connections,
     copies: isListed
       ? engineCopies({
           replicas,
           versions: [...versions, ...older],
           packages,
-          own: { name: deps.replica(), choice, installFailed: deps.installFailed() },
+          next,
+          installs: deps.installsFromStore(),
+          own: {
+            name: deps.replica(),
+            choice,
+            installFailed: deps.installFailed(),
+            isShort: deps.notLoaded().length > 0,
+          },
           now: deps.now(),
         })
       : [],

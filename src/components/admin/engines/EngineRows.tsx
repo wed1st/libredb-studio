@@ -1,5 +1,6 @@
 import { useId } from "react";
 import { Checkbox } from "@/components/ui/checkbox";
+import { canBeTicked } from "@/lib/provider-install/engine-counts";
 import type { EngineRow, EnginesAnswer } from "@/lib/provider-install/engines-answer-types";
 import { cn } from "@/lib/utils";
 import { connectionCounts, groupRows, isReadable, isTicked, type Ticks } from "./engines-model";
@@ -47,8 +48,8 @@ export function EngineRows({
                 row={row}
                 notes={[...rowTexts(answer, row, counts), found.get(row.package)].filter(isText)}
                 isOn={isReadable(answer) ? isTicked(answer, ticks, row) : null}
-                // What no save changes: a refused package, and everything where the choice is not made here.
-                isOff={!answer.access.writable || row.state === "refused"}
+                // What no save changes: a refused package, one that leaves, and everything where the choice is not made here.
+                isOff={!answer.access.writable || !canBeTicked(row)}
                 onTick={(isOn) => onTick(row, isOn)}
               />
             </li>

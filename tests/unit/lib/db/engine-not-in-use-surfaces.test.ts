@@ -245,12 +245,14 @@ function filesOfSource(pattern: RegExp): string[] {
 describe("the readers of the catalog in Studio's source", () => {
   test("the files that read the refused packages' engines are these, each with its answer for one not in use", () => {
     const readers = {
-      "lib/catalog/served-client-catalog.ts": "hands the browser notInUseEngines beside them",
       "lib/governance/preflight.ts": "asks notInUseEngines too",
       // A sample of an engine no one uses is not offered, and that is no fault to report.
       "lib/provider-host/declared-samples.ts": "leaves it out",
     };
     expect(filesOfSource(/\bunavailableEngines\(/)).toEqual(Object.keys(readers));
+    // With the engines that wait for the restart beside them, which is what a person is answered.
+    const readersNow = { "lib/catalog/served-client-catalog.ts": "hands the browser notInUseEngines beside them" };
+    expect(filesOfSource(/\bunavailableNow\(/)).toEqual(Object.keys(readersNow));
   });
 
   test("the files that decide on what the server knows of a type are these, each with its answer for one not in use", () => {
