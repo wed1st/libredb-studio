@@ -21,10 +21,11 @@ export function useThresholdConfig(): UseThresholdConfigResult {
   const [ready, setReady] = useState(false);
   const [failed, setFailed] = useState(false);
   const mountedRef = useRef(true);
+  const readyRef = useRef(false);
   const requestIdRef = useRef(0);
   const controllerRef = useRef<AbortController | null>(null);
 
-  const load = useCallback(async (isInitial: boolean) => {
+  const load = useCallback(async () => {
     controllerRef.current?.abort();
     const controller = new AbortController();
     controllerRef.current = controller;
@@ -33,12 +34,13 @@ export function useThresholdConfig(): UseThresholdConfigResult {
     try {
       const response = await fetchThresholdConfig(controller.signal);
       if (!mountedRef.current || requestIdRef.current !== id) return;
+      readyRef.current = true;
       setThresholds(response.thresholds);
       setReady(true);
       setFailed(false);
     } catch {
       if (!mountedRef.current || controller.signal.aborted || requestIdRef.current !== id) return;
-      if (isInitial) {
+      if (!readyRef.current) {
         setThresholds(DEFAULT_THRESHOLDS);
         setFailed(true);
       }
@@ -46,16 +48,16 @@ export function useThresholdConfig(): UseThresholdConfigResult {
   }, []);
 
   const refresh = useCallback(async () => {
-    await load(false);
+    await load();
   }, [load]);
 
   useEffect(() => {
     mountedRef.current = true;
-    void load(true);
+    void load();
 
     const onVisibilityChange = () => {
       if (document.visibilityState === "visible") {
-        void load(false);
+        void load();
       }
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
