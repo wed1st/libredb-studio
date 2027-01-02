@@ -21,49 +21,52 @@ export function useThresholdConfig(): UseThresholdConfigResult {
   const [ready, setReady] = useState(false);
   const [failed, setFailed] = useState(false);
   const mountedRef = useRef(true);
+  const requestIdRef = useRef(0);
+  const controllerRef = useRef<AbortController | null>(null);
 
-  const refresh = useCallback(async () => {
+  const load = useCallback(async (isInitial: boolean) => {
+    controllerRef.current?.abort();
+    const controller = new AbortController();
+    controllerRef.current = controller;
+    const id = ++requestIdRef.current;
+
     try {
-      const response = await fetchThresholdConfig();
-      if (!mountedRef.current) return;
+      const response = await fetchThresholdConfig(controller.signal);
+      if (!mountedRef.current || requestIdRef.current !== id) return;
       setThresholds(response.thresholds);
       setReady(true);
       setFailed(false);
     } catch {
-      // Keep the latest known thresholds (or defaults) on transient failure
+      if (!mountedRef.current || controller.signal.aborted || requestIdRef.current !== id) return;
+      if (isInitial) {
+        setThresholds(DEFAULT_THRESHOLDS);
+        setFailed(true);
+      }
     }
   }, []);
 
+  const refresh = useCallback(async () => {
+    await load(false);
+  }, [load]);
+
   useEffect(() => {
     mountedRef.current = true;
-    const controller = new AbortController();
-
-    void fetchThresholdConfig(controller.signal)
-      .then((response) => {
-        if (!mountedRef.current) return;
-        setThresholds(response.thresholds);
-        setReady(true);
-        setFailed(false);
-      })
-      .catch(() => {
-        if (!mountedRef.current || controller.signal.aborted) return;
-        setThresholds(DEFAULT_THRESHOLDS);
-        setFailed(true);
-      });
+    void load(true);
 
     const onVisibilityChange = () => {
       if (document.visibilityState === "visible") {
-        void refresh();
+        void load(false);
       }
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
 
     return () => {
       mountedRef.current = false;
-      controller.abort();
+      requestIdRef.current += 1;
+      controllerRef.current?.abort();
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [refresh]);
+  }, [load]);
 
   return { thresholds, ready, failed, refresh };
 }

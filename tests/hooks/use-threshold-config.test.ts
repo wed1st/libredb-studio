@@ -136,4 +136,40 @@ describe("threshold-config-client and useThresholdConfig", () => {
     expect(result.current.ready).toBe(true);
     expect(result.current.thresholds).toEqual(CUSTOM_THRESHOLDS);
   });
+
+  test("a stale initial failure finishing after a successful refresh does not overwrite state", async () => {
+    let resolveFirst!: (res: { ok: boolean; status: number; json: unknown }) => void;
+    let calls = 0;
+    mockGlobalFetch({
+      "/api/threshold-config": () => {
+        calls++;
+        if (calls === 1) {
+          return new Promise((resolve) => {
+            resolveFirst = resolve;
+          });
+        }
+        return { ok: true, status: 200, json: { thresholds: CUSTOM_THRESHOLDS, writable: true, source: "server" } };
+      },
+    });
+
+    const { result } = renderHook(() => useThresholdConfig());
+    await waitFor(() => expect(calls).toBe(1));
+
+    // Refresh completes with fresh server thresholds while the initial request is still in flight
+    await act(async () => {
+      await result.current.refresh();
+    });
+    expect(result.current.ready).toBe(true);
+    expect(result.current.failed).toBe(false);
+    expect(result.current.thresholds).toEqual(CUSTOM_THRESHOLDS);
+
+    // Initial request later fails — must be ignored
+    await act(async () => {
+      resolveFirst({ ok: false, status: 500, json: { error: "stale failure" } });
+      await Promise.resolve();
+    });
+    expect(result.current.ready).toBe(true);
+    expect(result.current.failed).toBe(false);
+    expect(result.current.thresholds).toEqual(CUSTOM_THRESHOLDS);
+  });
 });
