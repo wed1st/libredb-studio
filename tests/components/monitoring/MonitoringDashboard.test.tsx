@@ -47,14 +47,23 @@ const monitoringDataDefaults = (): MonitoringHookState => ({
 });
 
 const mockUseMonitoringData = mock(monitoringDataDefaults);
+let thresholdConfigFailed = false;
 
 mock.module("@/hooks/use-monitoring-data", () => ({
   useMonitoringData: mockUseMonitoringData,
 }));
 
+mock.module("@/hooks/use-threshold-config", () => ({
+  useThresholdConfig: () => ({
+    thresholds: DEFAULT_THRESHOLDS,
+    ready: !thresholdConfigFailed,
+    failed: thresholdConfigFailed,
+    refresh: async () => {},
+  }),
+}));
+
 mock.module("@/lib/storage", () => ({
   storage: {
-    getThresholdConfig: mock(() => DEFAULT_THRESHOLDS),
     getConnections: mock(() => [
       {
         id: "c1",
@@ -1146,5 +1155,17 @@ describe("MonitoringDashboard on a served provider package's engine", () => {
     const handed = handedConnections();
     expect(handed.length).toBeGreaterThan(0);
     expect(handed.filter((connection) => connection !== null)).toEqual([]);
+  });
+
+  test("shows a notice when the server alert thresholds could not be read", async () => {
+    thresholdConfigFailed = true;
+    try {
+      const { view } = await openOn(PANELS_ID);
+      expect(view.getByTestId("threshold-config-error").textContent).toBe(
+        "The alert thresholds of this server could not be read. Monitoring uses the built-in defaults.",
+      );
+    } finally {
+      thresholdConfigFailed = false;
+    }
   });
 });

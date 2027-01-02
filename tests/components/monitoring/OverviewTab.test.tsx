@@ -9,7 +9,6 @@ import { OverviewTab } from "@/components/monitoring/tabs/OverviewTab";
 import type { MonitoringPanel, MonitoringPanelOffer } from "@/lib/db/engine-facets/types";
 import { publishedEngine } from "../../helpers/planted-client-catalog";
 import { flattenTree } from "@/components/object-tree/flatten";
-import { storage } from "@/lib/storage";
 import type { MonitoringData } from "@/lib/db/types";
 import type { TimeSeriesPoint } from "@/lib/time-series-buffer";
 
@@ -101,10 +100,9 @@ function makeHistory(): TimeSeriesPoint<MonitoringData>[] {
 describe("OverviewTab", () => {
   afterEach(() => {
     cleanup();
-    localStorage.removeItem("libredb_threshold_config");
   });
 
-  test("uses saved monitoring thresholds and falls back for missing metrics", () => {
+  test("uses passed monitoring thresholds and falls back for missing metrics", () => {
     const data = makeData();
     const { getByText, rerender } = render(<OverviewTab offer={ALL_PANELS} data={data} loading={false} />);
     const connectionCard = () => getByText("Connections").closest('[data-slot="card"]')!;
@@ -112,32 +110,43 @@ describe("OverviewTab", () => {
     expect(connectionCard().className).toContain("border-hue-green");
     expect(cacheCard().className).toContain("border-hue-green");
 
-    storage.saveThresholdConfig([
-      { metric: "connectionPercent", warning: 5, critical: 7, direction: "above", label: "Connections" },
-      { metric: "cacheHitRatio", warning: 99, critical: 97, direction: "below", label: "Cache" },
-    ]);
-    rerender(<OverviewTab offer={ALL_PANELS} data={data} loading={false} />);
+    rerender(
+      <OverviewTab
+        offer={ALL_PANELS}
+        data={data}
+        loading={false}
+        thresholds={[
+          { metric: "connectionPercent", warning: 5, critical: 7, direction: "above", label: "Connections" },
+          { metric: "cacheHitRatio", warning: 99, critical: 97, direction: "below", label: "Cache" },
+        ]}
+      />,
+    );
     expect(connectionCard().className).toContain("border-hue-red");
     expect(cacheCard().className).toContain("border-hue-red");
 
-    storage.saveThresholdConfig([]);
-    rerender(<OverviewTab offer={ALL_PANELS} data={data} loading={false} />);
+    rerender(<OverviewTab offer={ALL_PANELS} data={data} loading={false} thresholds={[]} />);
     expect(connectionCard().className).toContain("border-hue-green");
     expect(cacheCard().className).toContain("border-hue-green");
   });
 
   test("does not grade missing readings at saved boundaries", () => {
-    storage.saveThresholdConfig([
-      { metric: "connectionPercent", warning: 0, critical: 0, direction: "above", label: "Connections" },
-      { metric: "cacheHitRatio", warning: 100, critical: 100, direction: "below", label: "Cache" },
-    ]);
     const base = makeData();
     const data = {
       ...base,
       overview: { ...base.overview, maxConnections: 0 },
       performance: { ...base.performance, cacheHitRatio: undefined },
     } as MonitoringData;
-    const { getByText } = render(<OverviewTab offer={ALL_PANELS} data={data} loading={false} />);
+    const { getByText } = render(
+      <OverviewTab
+        offer={ALL_PANELS}
+        data={data}
+        loading={false}
+        thresholds={[
+          { metric: "connectionPercent", warning: 0, critical: 0, direction: "above", label: "Connections" },
+          { metric: "cacheHitRatio", warning: 100, critical: 100, direction: "below", label: "Cache" },
+        ]}
+      />,
+    );
     expect(getByText("Connections").closest('[data-slot="card"]')!.className).toContain("border-hue-green");
     expect(getByText("Cache Hit").closest('[data-slot="card"]')!.className).toContain("border-hue-green");
   });

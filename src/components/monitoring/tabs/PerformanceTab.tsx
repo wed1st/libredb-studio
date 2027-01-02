@@ -8,8 +8,13 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Badge } from "@/components/ui/badge";
 import type { MonitoringData } from "@/lib/db/types";
 import type { TimeSeriesPoint } from "@/lib/time-series-buffer";
-import { evaluateThreshold, getThresholdColor, thresholdFor } from "@/lib/monitoring-thresholds";
-import { storage } from "@/lib/storage";
+import {
+  DEFAULT_THRESHOLDS,
+  type ThresholdConfig,
+  evaluateThreshold,
+  getThresholdColor,
+  thresholdFor,
+} from "@/lib/monitoring-thresholds";
 import { CACHE_HIT_RATIO_UNAVAILABLE } from "@/lib/monitoring-cache-ratio";
 import { MetricChart } from "./MetricChart";
 import { PanelUnavailable } from "../PanelUnavailable";
@@ -91,9 +96,10 @@ interface PerformanceTabProps {
   data: MonitoringData | null;
   loading: boolean;
   history?: TimeSeriesPoint<MonitoringData>[];
+  thresholds?: ThresholdConfig[];
 }
 
-export function PerformanceTab({ data, loading, history = [] }: PerformanceTabProps) {
+export function PerformanceTab({ data, loading, history = [], thresholds = DEFAULT_THRESHOLDS }: PerformanceTabProps) {
   if (loading && !data) {
     return <PerformanceSkeleton />;
   }
@@ -138,9 +144,6 @@ export function PerformanceTab({ data, loading, history = [] }: PerformanceTabPr
     bufferPoolUsage === undefined ? undefined : { usage: bufferPoolUsage, ...getHealthStatus(bufferPoolUsage) };
   const deadlocks = performance?.deadlocks;
 
-  // Read storage here: storage-facade imports the defaults, so the threshold helper
-  // must stay pure to avoid a circular dependency.
-  const thresholds = storage.getThresholdConfig();
   // An absent metric remains ungraded regardless of the saved thresholds.
   const cacheThreshold =
     cacheHitRatio === undefined

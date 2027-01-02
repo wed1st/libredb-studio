@@ -43,7 +43,6 @@ mock.module("@/lib/storage/types", () => ({
     "saved_charts",
     "active_connection_id",
     "audit_log",
-    "threshold_config",
   ],
 }));
 
@@ -240,7 +239,7 @@ describe("API routes: provider error propagation", () => {
     expect(mockProvider.getAllData).toHaveBeenCalledWith("user@test.com");
   });
 
-  test("PUT validates all 8 valid collection names", async () => {
+  test("PUT validates all 7 valid collection names", async () => {
     const validPayloads: Record<string, unknown> = {
       connections: [],
       history: [],
@@ -249,7 +248,6 @@ describe("API routes: provider error propagation", () => {
       saved_charts: [],
       active_connection_id: "c1",
       audit_log: [],
-      threshold_config: [],
     };
 
     for (const [collection, data] of Object.entries(validPayloads)) {

@@ -11,9 +11,8 @@ import type {
   ConnectionReadResult,
   AccountWriteOptions,
   CredentialEnvelopeState,
-  LegacyMaskingConfigRow,
-  MaskingPolicyInitDecision,
-  MaskingPolicyInitResult,
+  DeploymentMetaInitResult,
+  LegacyUserConfigRow,
   OwnerClaimOffer,
   OwnerClaimRefusal,
   OwnerRowsMove,
@@ -47,7 +46,6 @@ import type {
   StoredReplica,
   StoredSettings,
 } from "./types";
-import type { MaskingConfig } from "@/lib/data-masking";
 import type { DatabaseConnection } from "@/lib/types";
 
 /**
@@ -554,18 +552,20 @@ class CredentialEncryptingProvider implements SealedStorageProvider {
     return this.inner.deleteOwnerRows(legacyKey);
   }
 
-  getMaskingPolicy(): Promise<MaskingConfig | null> {
-    return this.inner.getMaskingPolicy();
+  getDeploymentMeta(metaKey: string): Promise<string | null> {
+    return this.inner.getDeploymentMeta(metaKey);
   }
 
-  setMaskingPolicy(policy: MaskingConfig): Promise<void> {
-    return this.inner.setMaskingPolicy(policy);
+  setDeploymentMeta(metaKey: string, value: string): Promise<void> {
+    return this.inner.setDeploymentMeta(metaKey, value);
   }
 
-  initializeMaskingPolicy(
-    decide: (legacyRows: readonly LegacyMaskingConfigRow[]) => MaskingPolicyInitDecision,
-  ): Promise<MaskingPolicyInitResult> {
-    return this.inner.initializeMaskingPolicy(decide);
+  initializeDeploymentMeta<TDecision extends { readonly serialized: string }>(
+    metaKey: string,
+    legacyCollection: string,
+    decide: (legacyRows: readonly LegacyUserConfigRow[]) => TDecision,
+  ): Promise<DeploymentMetaInitResult<TDecision>> {
+    return this.inner.initializeDeploymentMeta(metaKey, legacyCollection, decide);
   }
 
   /**

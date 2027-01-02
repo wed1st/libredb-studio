@@ -877,8 +877,6 @@ function getCollectionData(collection: string): unknown {
       return storage.getActiveConnectionId();
     case "audit_log":
       return storage.getAuditLog();
-    case "threshold_config":
-      return storage.getThresholdConfig();
     case "dismissed_seeds":
       return storage.getDismissedSeeds();
     case "favorite_connections":

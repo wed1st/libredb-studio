@@ -26,8 +26,20 @@ mock.module("@/lib/monitoring-thresholds", () => ({
 import { describe, test, expect, beforeEach, afterEach } from "bun:test";
 import { render, fireEvent, act, waitFor, cleanup } from "@testing-library/react";
 import React from "react";
+import { mockGlobalFetch, restoreGlobalFetch } from "../../helpers/mock-fetch";
 
 import { SecurityTab } from "@/components/admin/tabs/SecurityTab";
+
+const TEST_DEFAULT_THRESHOLDS = [
+  { metric: "cacheHitRatio", warning: 90, critical: 80, direction: "below" as const, label: "Cache Hit Ratio" },
+  { metric: "connectionPercent", warning: 70, critical: 90, direction: "above" as const, label: "Connection Usage" },
+];
+
+let serverThresholds = TEST_DEFAULT_THRESHOLDS;
+let serverWritable = true;
+let failThresholdGet = false;
+let failThresholdPut = false;
+let putPayloads: unknown[] = [];
 
 // =============================================================================
 // SecurityTab Tests
@@ -43,13 +55,44 @@ function clickRadixTab(element: HTMLElement) {
 describe("SecurityTab", () => {
   afterEach(() => {
     cleanup();
+    restoreGlobalFetch();
   });
 
   beforeEach(() => {
-    // Clear localStorage between tests
-    if (typeof localStorage !== "undefined") {
-      localStorage.removeItem("libredb_threshold_config");
-    }
+    serverThresholds = TEST_DEFAULT_THRESHOLDS;
+    serverWritable = true;
+    failThresholdGet = false;
+    failThresholdPut = false;
+    putPayloads = [];
+    mockGlobalFetch({
+      "/api/threshold-config": async (req) => {
+        if (req.method === "PUT") {
+          if (failThresholdPut) {
+            return { ok: false, status: 500, json: { error: "Save failed" } };
+          }
+          const parsed = (await req.json()) as { thresholds: typeof TEST_DEFAULT_THRESHOLDS };
+          putPayloads.push(parsed.thresholds);
+          serverThresholds = parsed.thresholds;
+          return {
+            ok: true,
+            status: 200,
+            json: { thresholds: serverThresholds, writable: true, source: "server" },
+          };
+        }
+        if (failThresholdGet) {
+          return { ok: false, status: 500, json: { error: "Thresholds unavailable" } };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: {
+            thresholds: serverThresholds,
+            writable: serverWritable,
+            source: serverWritable ? "server" : "default",
+          },
+        };
+      },
+    });
   });
 
   test("renders 3 tabs (Data Masking, Access, Thresholds)", async () => {
@@ -281,10 +324,11 @@ describe("SecurityTab", () => {
       clickRadixTab(getByText("Thresholds"));
     });
 
-    // Change a slider value so Save becomes enabled
+    // Change a slider value so Save becomes enabled (wait for initial fetch to finish unlocking sliders)
     await waitFor(() => {
       const sliders = container.querySelectorAll('[role="slider"]');
       expect(sliders.length).toBeGreaterThan(0);
+      expect(sliders[0].getAttribute("data-disabled")).toBeNull();
     });
 
     const sliders = container.querySelectorAll('[role="slider"]');
@@ -298,67 +342,137 @@ describe("SecurityTab", () => {
       fireEvent.click(getByText("Save Config"));
     });
 
-    // Verify localStorage was written
-    const stored = localStorage.getItem("libredb_threshold_config");
-    expect(stored).not.toBeNull();
-    const parsed = JSON.parse(stored!);
-    expect(Array.isArray(parsed)).toBe(true);
-    expect(parsed.length).toBe(2);
+    // Verify PUT /api/threshold-config was called
+    await waitFor(() => {
+      expect(putPayloads.length).toBe(1);
+    });
+    expect(Array.isArray(putPayloads[0])).toBe(true);
+    expect((putPayloads[0] as unknown[]).length).toBe(2);
 
     // Verify success toast
     expect(mockToastSuccess).toHaveBeenCalledWith("Threshold configuration saved");
   });
 
-  test("reset defaults restores values and shows success toast", async () => {
+  test("reset defaults stages defaults and waits for Save Config", async () => {
     mockToastSuccess.mockClear();
 
-    // Pre-seed localStorage with custom thresholds
-    const custom = [
+    serverThresholds = [
       { metric: "cacheHitRatio", warning: 50, critical: 30, direction: "below", label: "Cache Hit Ratio" },
       { metric: "connectionPercent", warning: 60, critical: 85, direction: "above", label: "Connection Usage" },
     ];
-    localStorage.setItem("libredb_threshold_config", JSON.stringify(custom));
 
     let renderResult: ReturnType<typeof render>;
     await act(async () => {
       renderResult = render(<SecurityTab />);
     });
-    const { getByText, queryByText } = renderResult!;
+    const { getByText, queryByText, queryAllByText } = renderResult!;
 
     await act(async () => {
       clickRadixTab(getByText("Thresholds"));
     });
 
-    // Click Reset Defaults
+    await waitFor(() => {
+      expect(queryByText("50%")).not.toBeNull();
+    });
+
+    // Click Reset Defaults — should NOT call PUT yet
     await act(async () => {
       fireEvent.click(getByText("Reset Defaults"));
     });
 
-    // Verify default values are shown (from the mock DEFAULT_THRESHOLDS)
+    expect(putPayloads.length).toBe(0);
     await waitFor(() => {
-      // Cache Hit Ratio warning=90, critical=80 (defaults)
-      expect(queryByText("Cache Hit Ratio")).not.toBeNull();
-      expect(queryByText("Connection Usage")).not.toBeNull();
+      expect(queryAllByText("90%").length).toBeGreaterThan(0);
+      expect(queryByText("80%")).not.toBeNull();
     });
 
-    // Verify localStorage was overwritten with defaults
-    const stored = localStorage.getItem("libredb_threshold_config");
-    expect(stored).not.toBeNull();
-    const parsed = JSON.parse(stored!);
-    expect(parsed[0].warning).toBe(90);
-    expect(parsed[0].critical).toBe(80);
+    // Clicking Save Config persists the staged defaults
+    await act(async () => {
+      fireEvent.click(getByText("Save Config"));
+    });
 
-    // Verify success toast
-    expect(mockToastSuccess).toHaveBeenCalledWith("Thresholds reset to defaults");
+    await waitFor(() => {
+      expect(putPayloads.length).toBe(1);
+    });
+    const saved = putPayloads[0] as typeof TEST_DEFAULT_THRESHOLDS;
+    expect(saved[0].warning).toBe(90);
+    expect(saved[0].critical).toBe(80);
+    expect(mockToastSuccess).toHaveBeenCalledWith("Threshold configuration saved");
   });
 
-  test("loads thresholds from localStorage on mount", async () => {
-    // Pre-seed localStorage with custom values
-    const custom = [
+  test("shows read-only notice and disables controls in local storage mode", async () => {
+    serverWritable = false;
+
+    let renderResult: ReturnType<typeof render>;
+    await act(async () => {
+      renderResult = render(<SecurityTab />);
+    });
+    const { getByText, getByTestId } = renderResult!;
+
+    await act(async () => {
+      clickRadixTab(getByText("Thresholds"));
+    });
+
+    await waitFor(() => {
+      expect(getByTestId("threshold-readonly-notice").textContent).toContain("read-only in local storage mode");
+    });
+    expect((getByText("Reset Defaults").closest("button") as HTMLButtonElement).disabled).toBe(true);
+    expect((getByText("Save Config").closest("button") as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  test("shows load error with retry when fetching thresholds fails", async () => {
+    failThresholdGet = true;
+
+    let renderResult: ReturnType<typeof render>;
+    await act(async () => {
+      renderResult = render(<SecurityTab />);
+    });
+    const { getByText, getByTestId, queryByTestId } = renderResult!;
+
+    await act(async () => {
+      clickRadixTab(getByText("Thresholds"));
+    });
+
+    await waitFor(() => {
+      expect(getByTestId("threshold-load-error").textContent).toContain("Thresholds unavailable");
+    });
+
+    // Retry while still failing keeps the error banner visible
+    await act(async () => {
+      fireEvent.click(getByText("Retry"));
+    });
+    await waitFor(() => {
+      expect(getByTestId("threshold-load-error").textContent).toContain("Thresholds unavailable");
+    });
+
+    failThresholdGet = false;
+    await act(async () => {
+      fireEvent.click(getByText("Retry"));
+    });
+    await waitFor(() => {
+      expect(queryByTestId("threshold-load-error")).toBeNull();
+    });
+
+    // Save failure surfaces an error toast without throwing
+    failThresholdPut = true;
+    const sliders = renderResult!.container.querySelectorAll('[role="slider"]');
+    await act(async () => {
+      (sliders[0] as HTMLElement).focus();
+      fireEvent.keyDown(sliders[0], { key: "ArrowRight" });
+    });
+    await act(async () => {
+      fireEvent.click(getByText("Save Config"));
+    });
+    await waitFor(() => {
+      expect((getByText("Save Config").closest("button") as HTMLButtonElement).disabled).toBe(false);
+    });
+  });
+
+  test("loads thresholds from server on mount", async () => {
+    serverThresholds = [
       { metric: "cacheHitRatio", warning: 55, critical: 40, direction: "below", label: "Cache Hit Ratio" },
       { metric: "connectionPercent", warning: 65, critical: 88, direction: "above", label: "Connection Usage" },
     ];
-    localStorage.setItem("libredb_threshold_config", JSON.stringify(custom));
 
     let renderResult: ReturnType<typeof render>;
     await act(async () => {
@@ -372,13 +486,9 @@ describe("SecurityTab", () => {
 
     // The custom warning/critical values should appear in the rendered output
     await waitFor(() => {
-      // cacheHitRatio warning=55 should be displayed
       expect(queryByText("55%")).not.toBeNull();
-      // cacheHitRatio critical=40 should be displayed
       expect(queryByText("40%")).not.toBeNull();
-      // connectionPercent warning=65 should be displayed
       expect(queryByText("65%")).not.toBeNull();
-      // connectionPercent critical=88 should be displayed
       expect(queryByText("88%")).not.toBeNull();
     });
   });

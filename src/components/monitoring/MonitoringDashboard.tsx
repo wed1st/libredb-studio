@@ -19,6 +19,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { useMonitoringData } from "@/hooks/use-monitoring-data";
+import { useThresholdConfig } from "@/hooks/use-threshold-config";
 import { storage } from "@/lib/storage";
 import { useAllConnections } from "@/hooks/use-all-connections";
 import { useProviderMetadata } from "@/hooks/use-provider-metadata";
@@ -84,6 +85,7 @@ export function MonitoringDashboard({ isEmbedded = false }: MonitoringDashboardP
 
   // Load connections (user + managed seed connections)
   const { connections: allConns } = useAllConnections();
+  const { thresholds, failed: thresholdsFailed } = useThresholdConfig();
   const engineCatalog = useEngineCatalog();
 
   // The id of the connection the page opened on without a pick. It is held while that connection is listed, whatever
@@ -398,6 +400,11 @@ export function MonitoringDashboard({ isEmbedded = false }: MonitoringDashboardP
                   {`Not offered by this engine: ${notOfferedTitles.join(", ")}.`}
                 </p>
               )}
+              {thresholdsFailed && (
+                <p className="px-3 py-1 text-xs text-warning sm:px-4" role="alert" data-testid="threshold-config-error">
+                  The alert thresholds of this server could not be read. Monitoring uses the built-in defaults.
+                </p>
+              )}
               {/* A failed refresh keeps this selection's earlier payload, so the failure is named beside it. */}
               {error && (
                 <p
@@ -412,10 +419,10 @@ export function MonitoringDashboard({ isEmbedded = false }: MonitoringDashboardP
 
             <div className="flex-1 overflow-auto">
               <TabsContent value="overview" className="h-full m-0 p-0">
-                <OverviewTab offer={offer} data={data} loading={loading} history={history} />
+                <OverviewTab offer={offer} data={data} loading={loading} history={history} thresholds={thresholds} />
               </TabsContent>
               <TabsContent value="performance" className="h-full m-0 p-0">
-                <PerformanceTab data={data} loading={loading} history={history} />
+                <PerformanceTab data={data} loading={loading} history={history} thresholds={thresholds} />
               </TabsContent>
               <TabsContent value="queries" className="h-full m-0 p-0">
                 <QueriesTab data={data} loading={loading} labels={metadata?.labels} />

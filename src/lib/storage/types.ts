@@ -1,7 +1,5 @@
 import type { DatabaseConnection, QueryHistoryItem, SavedQuery, SchemaSnapshot, SavedChartConfig } from "../types";
 import type { AuditEvent } from "../audit";
-import type { MaskingConfig } from "../data-masking";
-import type { ThresholdConfig } from "../monitoring-thresholds";
 import type { StorageProviderType } from "./provider-type";
 
 /**
@@ -16,7 +14,6 @@ export interface StorageData {
   saved_charts: SavedChartConfig[];
   active_connection_id: string | null;
   audit_log: AuditEvent[];
-  threshold_config: ThresholdConfig[];
   /** seedIds the user dismissed (deleted a managed:false seed copy) so it is not re-added. */
   dismissed_seeds: string[];
   /**
@@ -68,7 +65,6 @@ export const STORAGE_COLLECTIONS: StorageCollection[] = [
   "saved_charts",
   "active_connection_id",
   "audit_log",
-  "threshold_config",
   "dismissed_seeds",
   "favorite_connections",
   "connection_order",
@@ -80,7 +76,7 @@ export const STORAGE_COLLECTIONS: StorageCollection[] = [
  * Implements the Strategy Pattern: every store under ./providers implements this.
  */
 export interface ServerStorageProvider
-  extends PasskeyStore, ProviderSetStore, OwnerClaimStore, SettingsStore, MaskingPolicyStore {
+  extends PasskeyStore, ProviderSetStore, OwnerClaimStore, SettingsStore, DeploymentMetaStore {
   /** Create tables if they don't exist */
   initialize(): Promise<void>;
   /** Get all collections for a user */
@@ -929,40 +925,47 @@ export const MASKING_POLICY_META_KEY = "masking_policy";
 /** The retired per-user `user_storage` collection name consulted once during first-boot migration (#2573). */
 export const LEGACY_MASKING_CONFIG_COLLECTION = "masking_config";
 
-/** One legacy per-user `masking_config` row paired with its account role (if the owner is in `accounts`). */
-export interface LegacyMaskingConfigRow {
+/** The `storage_meta` key holding the deployment-wide monitoring threshold config JSON (#4173). */
+export const THRESHOLD_CONFIG_META_KEY = "threshold_config";
+
+/** The retired per-user `user_storage` collection name consulted once during first-boot migration (#4173). */
+export const LEGACY_THRESHOLD_CONFIG_COLLECTION = "threshold_config";
+
+/** Retired per-user collections that `getAllData` skips after promotion to deployment-wide `storage_meta`. */
+export const RETIRED_USER_STORAGE_COLLECTIONS: ReadonlySet<string> = new Set([
+  LEGACY_MASKING_CONFIG_COLLECTION,
+  LEGACY_THRESHOLD_CONFIG_COLLECTION,
+]);
+
+/** One legacy per-user `user_storage` row paired with its account role (if the owner is in `accounts`). */
+export interface LegacyUserConfigRow {
   readonly userId: string;
   readonly data: string;
   /** `true` if `userId` is an admin in `accounts`, `false` if a non-admin in `accounts`, `null` if not in `accounts` (e.g. OIDC). */
   readonly isAdmin: boolean | null;
 }
 
-export interface MaskingPolicyInitDecision {
-  readonly policy: MaskingConfig;
-  readonly adoptedFrom?: string;
-  readonly unmergedAdminCount?: number;
-  readonly seededFromFile?: string;
-}
-
-export type MaskingPolicyInitResult =
-  | { readonly outcome: "existing"; readonly policy: MaskingConfig }
-  | { readonly outcome: "initialized"; readonly decision: MaskingPolicyInitDecision };
+export type DeploymentMetaInitResult<TDecision> =
+  | { readonly outcome: "existing"; readonly value: string }
+  | { readonly outcome: "initialized"; readonly value: string; readonly decision: TDecision };
 
 /**
- * Deployment-wide masking policy persistence in `storage_meta` (#2573).
+ * Deployment-wide configuration persisted as JSON in `storage_meta` (#2573, #4173).
  * No credentials are stored here, so `CredentialEncryptingProvider` forwards every method unchanged.
  */
-export interface MaskingPolicyStore {
-  /** Read the deployment-wide masking policy, or null if not yet initialized. */
-  getMaskingPolicy(): Promise<MaskingConfig | null>;
-  /** Save the deployment-wide masking policy. */
-  setMaskingPolicy(policy: MaskingConfig): Promise<void>;
+export interface DeploymentMetaStore {
+  /** Read a deployment-wide JSON value from `storage_meta`, or null if not yet initialized. */
+  getDeploymentMeta(metaKey: string): Promise<string | null>;
+  /** Save a deployment-wide JSON value in `storage_meta`. */
+  setDeploymentMeta(metaKey: string, value: string): Promise<void>;
   /**
-   * Atomically ensure a deployment-wide masking policy exists in `storage_meta`:
-   * returns the existing policy when present, or runs `decide` over any legacy `masking_config` rows
-   * in `user_storage` and persists the chosen policy in the same transaction.
+   * Atomically ensure `metaKey` exists in `storage_meta`:
+   * returns the existing raw value when present, or runs `decide` over any legacy `legacyCollection`
+   * rows in `user_storage` and persists the chosen serialized value in the same transaction.
    */
-  initializeMaskingPolicy(
-    decide: (legacyRows: readonly LegacyMaskingConfigRow[]) => MaskingPolicyInitDecision,
-  ): Promise<MaskingPolicyInitResult>;
+  initializeDeploymentMeta<TDecision extends { readonly serialized: string }>(
+    metaKey: string,
+    legacyCollection: string,
+    decide: (legacyRows: readonly LegacyUserConfigRow[]) => TDecision,
+  ): Promise<DeploymentMetaInitResult<TDecision>>;
 }

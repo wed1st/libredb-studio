@@ -410,6 +410,14 @@ async function maskingPolicy(cookie: string): Promise<Record<string, unknown>> {
   return objectOf(objectOf(answer.body, "the answer of GET /api/masking-policy").policy, "the masking policy");
 }
 
+async function thresholdConfig(cookie: string): Promise<unknown[]> {
+  const answer = await call("GET", "/api/threshold-config", { cookie });
+  expectStatus(answer, 200, "GET /api/threshold-config");
+  const thresholds = objectOf(answer.body, "the answer of GET /api/threshold-config").thresholds;
+  if (!Array.isArray(thresholds)) throw new Error("GET /api/threshold-config did not return a thresholds array");
+  return thresholds;
+}
+
 async function put(cookie: string, collection: string, data: unknown): Promise<void> {
   expectStatus(await call("PUT", `/api/storage/${collection}`, { cookie, body: { data } }), 200, `PUT ${collection}`);
 }
@@ -834,9 +842,6 @@ async function seedReleased(): Promise<Baseline> {
           result: "success",
         },
       ],
-      threshold_config: [
-        { metric: "cacheHitRatio", warning: 91, critical: 81, direction: "below", label: "Cache Hit Ratio" },
-      ],
       dismissed_seeds: ["upgrade-dismissed"],
       favorite_connections: ["upgrade-type-postgres", "upgrade-type-mysql"],
       connection_order: adminConnections.map((each) => each.id),
@@ -854,6 +859,15 @@ async function seedReleased(): Promise<Baseline> {
     } else {
       const saved = await call("PUT", "/api/masking-policy", { cookie: admin, body: { policy: MASKING_RULES } });
       expectStatus(saved, 200, "PUT /api/masking-policy");
+    }
+    const thresholdRules = [
+      { metric: "cacheHitRatio", warning: 91, critical: 81, direction: "below", label: "Cache Hit Ratio" },
+    ];
+    if ((await call("GET", "/api/threshold-config", { cookie: admin })).status === 404) {
+      await put(admin, "threshold_config", thresholdRules);
+    } else {
+      const saved = await call("PUT", "/api/threshold-config", { cookie: admin, body: { thresholds: thresholdRules } });
+      expectStatus(saved, 200, "PUT /api/threshold-config");
     }
 
     // Accounts: created, a confirmed factor, a pending enrolment, a disabled one.
@@ -948,8 +962,8 @@ async function seedReleased(): Promise<Baseline> {
     }
 
     // What the released server answers, captured before it stops.
-    // The candidate serves the masking rules as the deployment's policy, which readEqual compares by itself.
-    const { masking_config: _maskingRules, ...adminData } = await storage(admin);
+    // The candidate serves masking rules and alert thresholds as deployment-wide configs, which readEqual compares by itself.
+    const { masking_config: _maskingRules, threshold_config: _thresholdRules, ...adminData } = await storage(admin);
     const userData = await storage(user);
     const adminManifest = manifestOf(adminConnections, secrets);
     const userManifest = manifestOf(userConnections, secrets);
@@ -1019,6 +1033,15 @@ async function readEqual(name: string, baseline: Baseline, server: Server): Prom
   report(`${name}: the admin's masking rules are the policy of both owners`, [
     ...maskingPolicyProblems(MASKING_RULES, adminPolicy).map((each) => `admin ${each}`),
     ...maskingPolicyProblems(MASKING_RULES, userPolicy).map((each) => `user ${each}`),
+  ]);
+  const expectedThresholds = JSON.stringify([
+    { metric: "cacheHitRatio", warning: 91, critical: 81, direction: "below", label: "Cache Hit Ratio" },
+  ]);
+  const adminThresholds = await thresholdConfig(admin);
+  const userThresholds = await thresholdConfig(user);
+  report(`${name}: the admin's alert thresholds are shared by both owners`, [
+    ...(JSON.stringify(adminThresholds) === expectedThresholds ? [] : [`admin got ${JSON.stringify(adminThresholds)}`]),
+    ...(JSON.stringify(userThresholds) === expectedThresholds ? [] : [`user got ${JSON.stringify(userThresholds)}`]),
   ]);
   report(`${name}: every secret hashes to the manifest`, [
     ...secretHashProblems(

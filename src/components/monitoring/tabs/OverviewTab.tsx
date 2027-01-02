@@ -10,8 +10,13 @@ import type { MonitoringPanelOffer } from "@/lib/db/engine-facets/types";
 import type { DatabaseOverview, MonitoringData } from "@/lib/db/types";
 import type { TimeSeriesPoint } from "@/lib/time-series-buffer";
 import { formatMetricValue } from "@/lib/monitoring-metric";
-import { evaluateThreshold, getThresholdColor, thresholdFor } from "@/lib/monitoring-thresholds";
-import { storage } from "@/lib/storage";
+import {
+  DEFAULT_THRESHOLDS,
+  type ThresholdConfig,
+  evaluateThreshold,
+  getThresholdColor,
+  thresholdFor,
+} from "@/lib/monitoring-thresholds";
 import { CACHE_HIT_RATIO_UNAVAILABLE } from "@/lib/monitoring-cache-ratio";
 import { sessionActivityFigure } from "@/lib/session-activity";
 import { MetricChart } from "./MetricChart";
@@ -26,9 +31,10 @@ interface OverviewTabProps {
   data: MonitoringData | null;
   loading: boolean;
   history?: TimeSeriesPoint<MonitoringData>[];
+  thresholds?: ThresholdConfig[];
 }
 
-export function OverviewTab({ offer, data, loading, history = [] }: OverviewTabProps) {
+export function OverviewTab({ offer, data, loading, history = [], thresholds = DEFAULT_THRESHOLDS }: OverviewTabProps) {
   if (loading && !data) {
     return <OverviewSkeleton />;
   }
@@ -78,9 +84,6 @@ export function OverviewTab({ offer, data, loading, history = [] }: OverviewTabP
       ? Math.round((activeConnections / connectionLimit) * 100)
       : null;
 
-  // Read storage here: storage-facade imports the defaults, so the threshold helper
-  // must stay pure to avoid a circular dependency.
-  const thresholds = storage.getThresholdConfig();
   // An unavailable measurement stays ungraded even if a saved threshold includes zero or 100.
   const connThreshold =
     connectionPercent === null

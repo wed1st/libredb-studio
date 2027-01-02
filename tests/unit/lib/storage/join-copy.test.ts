@@ -100,14 +100,20 @@ describe("joinServerRows", () => {
   test("a single setting keeps the server's value, and is the copy's when the server has none", () => {
     localModeCopy({
       active_connection_id: "local",
-      threshold_config: [{ metric: "local" }],
     });
 
     joinServerRows(rows({ active_connection_id: "server" }));
 
     expect(localStorage.getItem(getKey("active_connection_id"))).toBe("server");
-    expect(held("threshold_config")).toEqual([{ metric: "local" }]);
-    expect(unsentCollections()).toEqual(["threshold_config"]);
+    expect(unsentCollections()).toEqual([]);
+
+    localStorage.clear();
+    localModeCopy({
+      active_connection_id: "local-only",
+    });
+    joinServerRows(rows({}));
+    expect(localStorage.getItem(getKey("active_connection_id"))).toBe("local-only");
+    expect(unsentCollections()).toEqual(["active_connection_id"]);
   });
 
   test("a copy of a seed the account dismissed on the server is not added", () => {

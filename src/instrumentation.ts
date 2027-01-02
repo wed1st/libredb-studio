@@ -253,12 +253,17 @@ export async function register(): Promise<void> {
   if (settingsRead === null) startAgentResumeSweep();
   else void settingsRead.then(() => startAgentResumeSweep());
 
-  // Deployment-wide masking policy (#2573): in server storage mode, adopt a single legacy
-  // admin masking_config row or seed from MASKING_POLICY_PATH on first boot. Runs after
-  // stored settings' first read when enabled, never blocking boot.
+  // Deployment-wide masking policy (#2573) and alert thresholds (#4173): in server storage
+  // mode, run one-time legacy admin migration / seeding on first boot. Runs after stored
+  // settings' first read when enabled, never blocking boot.
   const { startMaskingPolicyInit } = await import("@/lib/masking-policy-service");
-  if (settingsRead === null) void startMaskingPolicyInit();
-  else void settingsRead.then(() => startMaskingPolicyInit());
+  const { startThresholdConfigInit } = await import("@/lib/threshold-config-service");
+  const startDeploymentConfigInits = () => {
+    void startMaskingPolicyInit();
+    void startThresholdConfigInit();
+  };
+  if (settingsRead === null) startDeploymentConfigInits();
+  else void settingsRead.then(startDeploymentConfigInits);
 
   // Built-in samples: which samples are enabled and admitted is decided here,
   // once, for the life of the process, and every enabled sample is marked

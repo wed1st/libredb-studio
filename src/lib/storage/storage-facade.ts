@@ -6,7 +6,6 @@
 
 import { DatabaseConnection, QueryHistoryItem, SavedQuery, SchemaSnapshot, SavedChartConfig } from "../types";
 import { type AuditEvent } from "../audit";
-import { DEFAULT_THRESHOLDS, type ThresholdConfig } from "../monitoring-thresholds";
 import {
   activeCatalogKey,
   readJSON,
@@ -335,19 +334,5 @@ export const storage = {
     const trimmed = events.slice(-MAX_AUDIT_EVENTS);
     writeJSON("audit_log", trimmed);
     dispatchChange("audit_log", trimmed);
-  },
-
-  // ═══════════════════════════════════════════════════════════════════════════
-  // Threshold Config (consolidated from SecurityTab.tsx)
-  // ═══════════════════════════════════════════════════════════════════════════
-
-  getThresholdConfig: (): ThresholdConfig[] => {
-    const data = readJSON<ThresholdConfig[]>("threshold_config");
-    return data ?? DEFAULT_THRESHOLDS;
-  },
-
-  saveThresholdConfig: (thresholds: ThresholdConfig[]) => {
-    writeJSON("threshold_config", thresholds);
-    dispatchChange("threshold_config", thresholds);
   },
 };

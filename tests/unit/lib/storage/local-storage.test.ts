@@ -45,7 +45,6 @@ describe("local-storage: getKey", () => {
     expect(getKey("history")).toBe("libredb_history");
     expect(getKey("saved_queries")).toBe("libredb_saved_queries");
     expect(getKey("audit_log")).toBe("libredb_audit_log");
-    expect(getKey("threshold_config")).toBe("libredb_threshold_config");
   });
 
   test("falls back to libredb_ prefix for unknown collections", () => {
@@ -599,11 +598,11 @@ describe("local-storage: claimAccountWorkspace", () => {
   test("a copy the first account kept and wrote to belongs to it, so a different account starts empty", () => {
     localStorage.clear();
     claimAccountWorkspace("admin@libredb.org");
-    localStorage.setItem(getKey("threshold_config"), '{"slowQueryMs":10}');
+    localStorage.setItem(getKey("audit_log"), '[{"id":"a1"}]');
 
     claimAccountWorkspace("user@libredb.org");
 
-    expect(localStorage.getItem(getKey("threshold_config"))).toBeNull();
+    expect(localStorage.getItem(getKey("audit_log"))).toBeNull();
     expect(localStorage.getItem(WORKSPACE_OWNER_KEY)).toBe("user@libredb.org");
   });
 

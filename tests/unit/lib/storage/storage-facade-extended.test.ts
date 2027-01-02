@@ -356,7 +356,6 @@ describe("storage facade: event dispatch completeness", () => {
     },
     { name: "deleteChart", fn: () => storage.deleteChart("ch1"), expectedCollection: "saved_charts" },
     { name: "saveAuditLog", fn: () => storage.saveAuditLog([]), expectedCollection: "audit_log" },
-    { name: "saveThresholdConfig", fn: () => storage.saveThresholdConfig([]), expectedCollection: "threshold_config" },
   ];
 
   for (const { name, fn, expectedCollection } of mutations) {

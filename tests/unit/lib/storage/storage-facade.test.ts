@@ -9,7 +9,6 @@ if (typeof globalThis.window === "undefined") {
 import { storage } from "@/lib/storage";
 import type { DatabaseConnection } from "@/lib/types";
 import type { AuditEvent } from "@/lib/audit";
-import type { ThresholdConfig } from "@/lib/monitoring-thresholds";
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -137,28 +136,6 @@ describe("storage facade: audit log", () => {
 // ── Masking config ───────────────────────────────────────────────────────────
 
 // ── Threshold config ─────────────────────────────────────────────────────────
-
-describe("storage facade: threshold config", () => {
-  beforeEach(() => {
-    localStorage.clear();
-  });
-
-  test("getThresholdConfig returns defaults when nothing stored", () => {
-    const config = storage.getThresholdConfig();
-    expect(config.length).toBeGreaterThan(0);
-    expect(config[0].metric).toBe("cacheHitRatio");
-  });
-
-  test("saveThresholdConfig / getThresholdConfig round-trip", () => {
-    const config: ThresholdConfig[] = [
-      { metric: "custom", warning: 50, critical: 80, direction: "above", label: "Custom" },
-    ];
-    storage.saveThresholdConfig(config);
-    const result = storage.getThresholdConfig();
-    expect(result.length).toBe(1);
-    expect(result[0].metric).toBe("custom");
-  });
-});
 
 // ── Favorite connections ─────────────────────────────────────────────────────
 

@@ -16,10 +16,24 @@ import {
   getBootMaskingPolicyFile,
   normalizeMaskingConfig,
   parseMaskingPolicyJson,
+  parseStoredMaskingPolicyJson,
   validateMaskingConfig,
 } from "@/lib/masking-policy-config";
 import { getStorageProvider, isServerStorageEnabled } from "@/lib/storage/factory";
-import type { LegacyMaskingConfigRow, MaskingPolicyInitDecision, MaskingPolicyStore } from "@/lib/storage/types";
+import {
+  type DeploymentMetaStore,
+  LEGACY_MASKING_CONFIG_COLLECTION,
+  type LegacyUserConfigRow,
+  MASKING_POLICY_META_KEY,
+} from "@/lib/storage/types";
+
+export interface MaskingPolicyInitDecision {
+  readonly policy: MaskingConfig;
+  readonly serialized: string;
+  readonly adoptedFrom?: string;
+  readonly unmergedAdminCount?: number;
+  readonly seededFromFile?: string;
+}
 
 const LOCAL_READ_ONLY_ERROR =
   "Masking policy is read-only in local storage mode. Configure MASKING_POLICY_PATH or enable a server STORAGE_PROVIDER.";
@@ -36,7 +50,7 @@ const LOCAL_READ_ONLY_ERROR =
  * - If zero admin candidate rows exist, seed from `filePolicy` (when set) or `DEFAULT_MASKING_CONFIG`.
  */
 export function decideInitialMaskingPolicy(
-  legacyRows: readonly LegacyMaskingConfigRow[],
+  legacyRows: readonly LegacyUserConfigRow[],
   fileSeed?: { readonly path: string; readonly config: MaskingConfig },
 ): MaskingPolicyInitDecision {
   const candidates: { readonly userId: string; readonly config: MaskingConfig }[] = [];
@@ -50,8 +64,10 @@ export function decideInitialMaskingPolicy(
     // The old toolbar toggle saved into the same `masking_config` row, so an admin who toggled
     // masking off for their own view would otherwise disable it for everyone on upgrade.
     // Adopt their patterns and roleSettings, but keep masking enabled deployment-wide.
+    const policy = { ...candidates[0].config, enabled: true };
     return {
-      policy: { ...candidates[0].config, enabled: true },
+      policy,
+      serialized: JSON.stringify(policy),
       adoptedFrom: candidates[0].userId,
     };
   }
@@ -61,6 +77,7 @@ export function decideInitialMaskingPolicy(
   if (candidates.length > 1) {
     return {
       policy: basePolicy,
+      serialized: JSON.stringify(basePolicy),
       unmergedAdminCount: candidates.length,
     };
   }
@@ -68,11 +85,12 @@ export function decideInitialMaskingPolicy(
   if (fileSeed) {
     return {
       policy: fileSeed.config,
+      serialized: JSON.stringify(fileSeed.config),
       seededFromFile: fileSeed.path,
     };
   }
 
-  return { policy: basePolicy };
+  return { policy: basePolicy, serialized: JSON.stringify(basePolicy) };
 }
 
 /**
@@ -80,11 +98,11 @@ export function decideInitialMaskingPolicy(
  * migration or `MASKING_POLICY_PATH` initial seed when no policy has been persisted yet.
  */
 export async function ensureServerMaskingPolicy(
-  store: MaskingPolicyStore,
+  store: DeploymentMetaStore,
   env: Readonly<Record<string, string | undefined>> = process.env,
 ): Promise<MaskingConfig> {
-  const existing = await store.getMaskingPolicy();
-  if (existing !== null) return existing;
+  const existing = await store.getDeploymentMeta(MASKING_POLICY_META_KEY);
+  if (existing !== null) return parseStoredMaskingPolicyJson(existing);
 
   const fileResult = getBootMaskingPolicyFile(env);
   if (fileResult.kind === "invalid") {
@@ -92,8 +110,12 @@ export async function ensureServerMaskingPolicy(
   }
   const fileSeed = fileResult.kind === "loaded" ? { path: fileResult.path, config: fileResult.config } : undefined;
 
-  const init = await store.initializeMaskingPolicy((legacyRows) => decideInitialMaskingPolicy(legacyRows, fileSeed));
-  if (init.outcome === "existing") return init.policy;
+  const init = await store.initializeDeploymentMeta(
+    MASKING_POLICY_META_KEY,
+    LEGACY_MASKING_CONFIG_COLLECTION,
+    (legacyRows) => decideInitialMaskingPolicy(legacyRows, fileSeed),
+  );
+  if (init.outcome === "existing") return parseStoredMaskingPolicyJson(init.value);
 
   const { decision } = init;
   if (decision.adoptedFrom !== undefined) {
@@ -165,7 +187,7 @@ export async function writeMaskingPolicy(rawPolicy: unknown): Promise<WriteMaski
     return { ok: false, status: 400, error: validated.error };
   }
 
-  await provider.setMaskingPolicy(validated.config);
+  await provider.setDeploymentMeta(MASKING_POLICY_META_KEY, JSON.stringify(validated.config));
   return {
     ok: true,
     response: { policy: validated.config, writable: true, source: "server" },

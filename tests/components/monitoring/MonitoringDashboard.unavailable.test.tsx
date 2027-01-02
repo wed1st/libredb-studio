@@ -59,10 +59,18 @@ mock.module("@/hooks/use-auth", () => ({
   useAuth: () => ({ user: { role: "admin" }, isAdmin: true, handleLogout: async () => {} }),
 }));
 
+mock.module("@/hooks/use-threshold-config", () => ({
+  useThresholdConfig: () => ({
+    thresholds: DEFAULT_THRESHOLDS,
+    ready: true,
+    failed: false,
+    refresh: async () => {},
+  }),
+}));
+
 mock.module("@/lib/storage", () => ({
   storage: {
     getActiveConnectionId: () => savedActiveId,
-    getThresholdConfig: () => DEFAULT_THRESHOLDS,
     getActiveCatalog: () => null,
     setActiveCatalog: () => {},
   },

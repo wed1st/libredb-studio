@@ -53,9 +53,8 @@ import {
 import type {
   AccountUpdateOptions,
   AccountWriteOptions,
-  LegacyMaskingConfigRow,
-  MaskingPolicyInitDecision,
-  MaskingPolicyInitResult,
+  DeploymentMetaInitResult,
+  LegacyUserConfigRow,
   OwnerClaimOffer,
   OwnerClaimRefusal,
   OwnerConnectionsReseal,
@@ -91,8 +90,7 @@ import {
   AccountWriteConflict,
   CREDENTIAL_ENVELOPE_KEY,
   envelopeStateOf,
-  LEGACY_MASKING_CONFIG_COLLECTION,
-  MASKING_POLICY_META_KEY,
+  RETIRED_USER_STORAGE_COLLECTIONS,
   RETIRED_ENVELOPE_MARKER,
   LastAdminError,
   OwnerClaimConflict,
@@ -104,8 +102,7 @@ import {
   StoreSettingMissingError,
 } from "../types";
 import type { DatabaseConnection } from "@/lib/types";
-import type { MaskingConfig } from "@/lib/data-masking";
-import { legacyRowIsAdmin, parseStoredMaskingPolicyJson } from "@/lib/masking-policy-config";
+import { legacyRowIsAdmin } from "@/lib/masking-policy-config";
 import { readSchemaName } from "../schema-name";
 import { logger } from "@/lib/logger";
 import { storagePoolConfig } from "../pool-config";
@@ -439,7 +436,7 @@ export class PostgresStorageProvider implements SealableStorageProvider {
 
     const result: Partial<StorageData> = {};
     for (const row of rows) {
-      if (row.collection === LEGACY_MASKING_CONFIG_COLLECTION) continue;
+      if (RETIRED_USER_STORAGE_COLLECTIONS.has(row.collection)) continue;
       try {
         (result as Record<string, unknown>)[row.collection] = JSON.parse(row.data);
       } catch {
@@ -1325,38 +1322,35 @@ export class PostgresStorageProvider implements SealableStorageProvider {
     });
   }
 
-  async getMaskingPolicy(): Promise<MaskingConfig | null> {
+  async getDeploymentMeta(metaKey: string): Promise<string | null> {
     this.ensurePool();
-    const { rows } = await this.pool!.query(`SELECT value FROM ${this.tables.storageMeta} WHERE key = $1`, [
-      MASKING_POLICY_META_KEY,
-    ]);
+    const { rows } = await this.pool!.query(`SELECT value FROM ${this.tables.storageMeta} WHERE key = $1`, [metaKey]);
     const row = rows[0] as { value: string } | undefined;
-    if (!row) return null;
-    return parseStoredMaskingPolicyJson(row.value);
+    return row ? row.value : null;
   }
 
-  async setMaskingPolicy(policy: MaskingConfig): Promise<void> {
+  async setDeploymentMeta(metaKey: string, value: string): Promise<void> {
     this.ensurePool();
     await this.pool!.query(
       `INSERT INTO ${this.tables.storageMeta} (key, value, updated_at)
        VALUES ($1, $2, NOW())
        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
-      [MASKING_POLICY_META_KEY, JSON.stringify(policy)],
+      [metaKey, value],
     );
   }
 
-  async initializeMaskingPolicy(
-    decide: (legacyRows: readonly LegacyMaskingConfigRow[]) => MaskingPolicyInitDecision,
-  ): Promise<MaskingPolicyInitResult> {
+  async initializeDeploymentMeta<TDecision extends { readonly serialized: string }>(
+    metaKey: string,
+    legacyCollection: string,
+    decide: (legacyRows: readonly LegacyUserConfigRow[]) => TDecision,
+  ): Promise<DeploymentMetaInitResult<TDecision>> {
     this.ensurePool();
     return this.transaction(async (client) => {
       await client.query(`LOCK TABLE ${this.tables.storageMeta} IN EXCLUSIVE MODE`);
-      const existing = await client.query(`SELECT value FROM ${this.tables.storageMeta} WHERE key = $1`, [
-        MASKING_POLICY_META_KEY,
-      ]);
+      const existing = await client.query(`SELECT value FROM ${this.tables.storageMeta} WHERE key = $1`, [metaKey]);
       const existingRow = existing.rows[0] as { value: string } | undefined;
       if (existingRow) {
-        return { outcome: "existing", policy: parseStoredMaskingPolicyJson(existingRow.value) };
+        return { outcome: "existing", value: existingRow.value };
       }
 
       const legacy = await client.query(
@@ -1365,9 +1359,9 @@ export class PostgresStorageProvider implements SealableStorageProvider {
          LEFT JOIN ${this.tables.accounts} a ON a.email = u.user_id
          WHERE u.collection = $1
          ORDER BY u.user_id`,
-        [LEGACY_MASKING_CONFIG_COLLECTION],
+        [legacyCollection],
       );
-      const legacyRows: LegacyMaskingConfigRow[] = (
+      const legacyRows: LegacyUserConfigRow[] = (
         legacy.rows as { user_id: string; data: string; role: string | null }[]
       ).map((row) => ({
         userId: row.user_id,
@@ -1380,9 +1374,9 @@ export class PostgresStorageProvider implements SealableStorageProvider {
         `INSERT INTO ${this.tables.storageMeta} (key, value, updated_at)
          VALUES ($1, $2, NOW())
          ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
-        [MASKING_POLICY_META_KEY, JSON.stringify(decision.policy)],
+        [metaKey, decision.serialized],
       );
-      return { outcome: "initialized", decision };
+      return { outcome: "initialized", value: decision.serialized, decision };
     });
   }
 

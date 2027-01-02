@@ -6,7 +6,7 @@ import { NextRequest } from "next/server";
 import { clearRateLimitState } from "@/lib/api/rate-limit";
 import { DEFAULT_MASKING_CONFIG, type MaskingConfig } from "@/lib/data-masking";
 import { resetBootMaskingPolicyFile, MASKING_POLICY_MAX_BYTES } from "@/lib/masking-policy-config";
-import type { LegacyMaskingConfigRow, MaskingPolicyInitDecision, MaskingPolicyStore } from "@/lib/storage/types";
+import type { DeploymentMetaStore, LegacyUserConfigRow } from "@/lib/storage/types";
 
 let mockSession: { username: string; role: "admin" | "user" } | null = {
   username: "admin@test.com",
@@ -20,29 +20,31 @@ mock.module("@/lib/auth", () => ({
   ),
 }));
 
-let storedPolicy: MaskingConfig | null = null;
-let legacyRows: LegacyMaskingConfigRow[] = [];
+let storedPolicy: string | null = null;
+let legacyRows: LegacyUserConfigRow[] = [];
 let serverMode = true;
 let throwOnStore = false;
 
-const mockStore: MaskingPolicyStore = {
-  getMaskingPolicy: mock(async () => {
+const mockStore: DeploymentMetaStore = {
+  getDeploymentMeta: mock(async () => {
     if (throwOnStore) throw new Error("store failure");
     return storedPolicy;
   }),
-  setMaskingPolicy: mock(async (policy: MaskingConfig) => {
+  setDeploymentMeta: mock(async (_key: string, value: string) => {
     if (throwOnStore) throw new Error("store write failure");
-    storedPolicy = policy;
+    storedPolicy = value;
   }),
-  initializeMaskingPolicy: mock(
-    async (decide: (rows: readonly LegacyMaskingConfigRow[]) => MaskingPolicyInitDecision) => {
-      if (throwOnStore) throw new Error("store init failure");
-      if (storedPolicy !== null) return { outcome: "existing" as const, policy: storedPolicy };
-      const decision = decide(legacyRows);
-      storedPolicy = decision.policy;
-      return { outcome: "initialized" as const, decision };
-    },
-  ),
+  async initializeDeploymentMeta<TDecision extends { readonly serialized: string }>(
+    _key: string,
+    _legacyCollection: string,
+    decide: (rows: readonly LegacyUserConfigRow[]) => TDecision,
+  ) {
+    if (throwOnStore) throw new Error("store init failure");
+    if (storedPolicy !== null) return { outcome: "existing" as const, value: storedPolicy };
+    const decision = decide(legacyRows);
+    storedPolicy = decision.serialized;
+    return { outcome: "initialized" as const, value: decision.serialized, decision };
+  },
 };
 
 mock.module("@/lib/storage/factory", () => ({
@@ -92,7 +94,8 @@ describe("/api/masking-policy", () => {
   });
 
   test("GET allows any signed-in user (admin or non-admin) to read deployment policy in server mode", async () => {
-    storedPolicy = { ...DEFAULT_MASKING_CONFIG, enabled: false };
+    const expected = { ...DEFAULT_MASKING_CONFIG, enabled: false };
+    storedPolicy = JSON.stringify(expected);
     mockSession = { username: "user@test.com", role: "user" };
 
     const res = await GET(new NextRequest("http://localhost/api/masking-policy"));
@@ -100,7 +103,7 @@ describe("/api/masking-policy", () => {
     expect(res.headers.get("Cache-Control")).toBe("no-store");
     const json = await res.json();
     expect(json).toEqual({
-      policy: storedPolicy,
+      policy: expected,
       writable: true,
       source: "server",
     });
@@ -158,13 +161,14 @@ describe("/api/masking-policy", () => {
   });
 
   test("PUT returns 403 for non-admin and leaves stored policy unchanged", async () => {
-    storedPolicy = { ...DEFAULT_MASKING_CONFIG, enabled: true };
+    const initial = JSON.stringify({ ...DEFAULT_MASKING_CONFIG, enabled: true });
+    storedPolicy = initial;
     mockSession = { username: "user@test.com", role: "user" };
 
     const res = await PUT(makePutRequest({ policy: { ...DEFAULT_MASKING_CONFIG, enabled: false } }));
     expect(res.status).toBe(403);
     expect(await res.json()).toMatchObject({ code: "ADMIN_REQUIRED" });
-    expect(storedPolicy.enabled).toBe(true);
+    expect(storedPolicy).toBe(initial);
   });
 
   test("PUT allows admin to persist policy and non-admin immediately reads updated policy", async () => {
@@ -217,7 +221,7 @@ describe("/api/masking-policy", () => {
   });
 
   test("first-boot migration adopts single admin row, falls back on multiple admin rows, and seeds file once", async () => {
-    const currentPolicy = () => storedPolicy;
+    const currentPolicy = () => (storedPolicy ? (JSON.parse(storedPolicy) as MaskingConfig) : null);
     // 1 admin row + 1 non-admin row -> adopts admin patterns/roleSettings, keeping enabled: true
     legacyRows = [
       {

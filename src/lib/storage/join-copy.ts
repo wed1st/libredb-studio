@@ -69,7 +69,6 @@ const JOINS: Readonly<Record<StorageCollection, Join>> = {
   saved_charts: byId,
   active_connection_id: oneValue,
   audit_log: byId,
-  threshold_config: oneValue,
   // A dismissed seed hides the account's copy of it, so a seed the account holds a copy of is not dismissed.
   dismissed_seeds: (stored, held, { connections }) =>
     append<string>(

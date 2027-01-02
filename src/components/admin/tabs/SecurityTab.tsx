@@ -1,15 +1,15 @@
 "use client";
 
-import { useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
 import { Slider } from "@/components/ui/slider";
-import { EyeOff, Lock, Activity, KeyRound, Save, RotateCcw } from "lucide-react";
+import { EyeOff, Lock, Activity, KeyRound, Save, RotateCcw, AlertTriangle } from "lucide-react";
 import { MaskingSettings } from "@/components/MaskingSettings";
 import { DEFAULT_THRESHOLDS, type ThresholdConfig } from "@/lib/monitoring-thresholds";
-import { storage } from "@/lib/storage";
+import { fetchThresholdConfig, updateThresholdConfig } from "@/lib/threshold-config-client";
 import { toast } from "sonner";
 
 const MASKING_TAB_LABEL = "Data Masking";
@@ -130,32 +130,84 @@ function AccessSummary() {
   );
 }
 
+function serializeThresholds(thresholds: ThresholdConfig[]): string {
+  return JSON.stringify(thresholds);
+}
+
 function ThresholdSettings() {
-  // getThresholdConfig() already falls back to DEFAULT_THRESHOLDS when nothing is
-  // stored, so reading it in the initializer covers both cases in one render.
-  const [thresholds, setThresholds] = useState<ThresholdConfig[]>(() => storage.getThresholdConfig());
-  const [hasChanges, setHasChanges] = useState(false);
+  const [thresholds, setThresholds] = useState<ThresholdConfig[]>(DEFAULT_THRESHOLDS);
+  const [savedThresholds, setSavedThresholds] = useState<ThresholdConfig[]>(DEFAULT_THRESHOLDS);
+  const [writable, setWritable] = useState(true);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  const loadThresholds = useCallback(async () => {
+    setLoading(true);
+    setLoadError(null);
+    try {
+      const response = await fetchThresholdConfig();
+      setThresholds(response.thresholds);
+      setSavedThresholds(response.thresholds);
+      setWritable(response.writable);
+    } catch (error) {
+      setLoadError(error instanceof Error ? error.message : "Failed to load threshold configuration");
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void fetchThresholdConfig(controller.signal)
+      .then((response) => {
+        if (controller.signal.aborted) return;
+        setThresholds(response.thresholds);
+        setSavedThresholds(response.thresholds);
+        setWritable(response.writable);
+        setLoadError(null);
+        setLoading(false);
+      })
+      .catch((error) => {
+        if (controller.signal.aborted) return;
+        setLoadError(error instanceof Error ? error.message : "Failed to load threshold configuration");
+        setLoading(false);
+      });
+    return () => controller.abort();
+  }, []);
+
+  const hasChanges = useMemo(
+    () => writable && serializeThresholds(thresholds) !== serializeThresholds(savedThresholds),
+    [writable, thresholds, savedThresholds],
+  );
 
   const updateThreshold = (index: number, field: "warning" | "critical", value: number) => {
+    if (!writable || saving) return;
     setThresholds((prev) => {
       const updated = [...prev];
       updated[index] = { ...updated[index], [field]: value };
       return updated;
     });
-    setHasChanges(true);
   };
 
-  const handleSave = () => {
-    storage.saveThresholdConfig(thresholds);
-    setHasChanges(false);
-    toast.success("Threshold configuration saved");
+  const handleSave = async () => {
+    if (!writable || saving) return;
+    setSaving(true);
+    try {
+      const response = await updateThresholdConfig(thresholds);
+      setThresholds(response.thresholds);
+      setSavedThresholds(response.thresholds);
+      toast.success("Threshold configuration saved");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Failed to save threshold configuration");
+    } finally {
+      setSaving(false);
+    }
   };
 
   const handleReset = () => {
+    if (!writable || saving) return;
     setThresholds(DEFAULT_THRESHOLDS);
-    storage.saveThresholdConfig(DEFAULT_THRESHOLDS);
-    setHasChanges(false);
-    toast.success("Thresholds reset to defaults");
   };
 
   const getSliderColors = (threshold: ThresholdConfig) => {
@@ -165,8 +217,39 @@ function ThresholdSettings() {
     return { warn: "text-warning", crit: "text-danger" };
   };
 
+  const controlsDisabled = !writable || loading || saving;
+
   return (
     <div className="space-y-6">
+      {!loading && !writable && (
+        <div
+          data-testid="threshold-readonly-notice"
+          className="flex items-start gap-2.5 rounded-lg border border-hairline bg-surface-raised px-3.5 py-2.5 text-xs text-fg-muted"
+        >
+          <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-fg-subtle" />
+          <span>
+            Alert thresholds are read-only in local storage mode and use the built-in defaults. Configure a server{" "}
+            <code className="font-mono text-fg-secondary">STORAGE_PROVIDER</code> to edit thresholds for all users.
+          </span>
+        </div>
+      )}
+
+      {loadError && (
+        <div
+          data-testid="threshold-load-error"
+          role="alert"
+          className="flex items-center justify-between gap-3 rounded-lg border border-danger-tint/30 bg-danger-tint/10 px-3.5 py-2.5 text-xs text-danger"
+        >
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+            <span>{loadError}</span>
+          </div>
+          <Button variant="ghost" size="sm" className="h-7 px-2 text-xs" onClick={loadThresholds}>
+            Retry
+          </Button>
+        </div>
+      )}
+
       <div className="rounded-xl border border-hairline bg-panel p-5">
         <h3 className="text-sm font-bold text-fg-secondary mb-4 flex items-center gap-2">
           <Activity className="h-4 w-4 text-brand" />
@@ -203,6 +286,7 @@ function ThresholdSettings() {
                       onValueChange={(v) => updateThreshold(index, "warning", v[0])}
                       max={max}
                       step={1}
+                      disabled={controlsDisabled}
                       className="[&_[role=slider]]:bg-warning-tint [&_[role=slider]]:border-warning-tint"
                     />
                   </div>
@@ -220,6 +304,7 @@ function ThresholdSettings() {
                       onValueChange={(v) => updateThreshold(index, "critical", v[0])}
                       max={max}
                       step={1}
+                      disabled={controlsDisabled}
                       className="[&_[role=slider]]:bg-danger-tint [&_[role=slider]]:border-danger-tint"
                     />
                   </div>
@@ -232,7 +317,13 @@ function ThresholdSettings() {
         </div>
 
         <div className="flex items-center justify-end gap-2 mt-6 pt-4 border-t border-hairline">
-          <Button variant="ghost" size="sm" className="text-fg-muted hover:text-fg-secondary" onClick={handleReset}>
+          <Button
+            variant="ghost"
+            size="sm"
+            className="text-fg-muted hover:text-fg-secondary"
+            onClick={handleReset}
+            disabled={controlsDisabled}
+          >
             <RotateCcw className="w-3.5 h-3.5 mr-1.5" />
             {RESET_LABEL}
           </Button>
@@ -240,7 +331,7 @@ function ThresholdSettings() {
             size="sm"
             className="bg-brand-solid hover:bg-brand-solid-hover text-white"
             onClick={handleSave}
-            disabled={!hasChanges}
+            disabled={!hasChanges || saving}
           >
             <Save className="w-3.5 h-3.5 mr-1.5" />
             {SAVE_LABEL}

@@ -602,13 +602,16 @@ Do not move rows by hand with `UPDATE user_storage SET user_id = ...`: a sealed 
 
 Set `STORAGE_PROVIDER` and restart.
 At each person's first sign-in in a browser that holds local-mode data, Studio reads the account's server data first and then adds what only the browser holds.
-Nothing the server holds is changed or removed: an entry both sides have keeps the server's version, and so does a single setting such as `active_connection_id` or `threshold_config`.
+Nothing the server holds is changed or removed: an entry both sides have keeps the server's version, and so does a single setting such as `active_connection_id`.
 Display masking is a deployment-wide policy rather than a per-user collection: with a server store it lives in `storage_meta` (`masking_policy`) and is served to every signed-in user from `GET /api/masking-policy` (only administrators may write it via `PUT /api/masking-policy`).
 On the first start after upgrading from an earlier release that kept per-user `masking_config` rows in `user_storage`, Studio adopts the row's patterns and role settings when exactly one admin row exists, and logs that it was adopted.
 Masking stays on (`enabled: true`) even if the adopted row had it off, because the old toolbar toggle saved into that same row.
 When several admin rows exist, Studio starts from `MASKING_POLICY_PATH` or the built-in defaults and logs a warning for review.
 The old per-user `masking_config` rows are no longer read.
 In `local` mode there is no server-side writable store, so the masking policy is read-only and comes from `MASKING_POLICY_PATH` (YAML or JSON, validated at boot) or the built-in defaults; a user's own on/off toggle preference stays in the browser (`libredb_masking_user_enabled`) and applies only when the policy enables masking and grants that role `canToggle`.
+Monitoring alert thresholds follow the same deployment-wide rule: with a server store they live in `storage_meta` (`threshold_config`) and are served to every signed-in user from `GET /api/threshold-config` (only administrators may write them via `PUT /api/threshold-config`).
+On the first start after upgrading from an earlier release that kept per-user `threshold_config` rows in `user_storage`, Studio adopts the row when a single admin saved one (or all admin rows match) and logs that it was adopted; when several differing admin rows exist, Studio keeps the built-in defaults and logs a warning for review.
+In `local` mode the Thresholds panel is read-only and uses the built-in defaults.
 A connection copied from a seed the account dismissed is not added again.
 The store is new, so the server begins with a few engines in use ([which ones, and when it does not](PROVIDER_HOST.md#the-engines-a-new-server-begins-with)).
 A connection of another engine moves as well, its password sealed: it is marked Not in use, and opens once an administrator has added its engine under Admin, Engines and Studio has restarted.

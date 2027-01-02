@@ -69,9 +69,8 @@ import type {
   AccountUpdateOptions,
   AccountWriteOptions,
   CredentialEnvelopeState,
-  LegacyMaskingConfigRow,
-  MaskingPolicyInitDecision,
-  MaskingPolicyInitResult,
+  DeploymentMetaInitResult,
+  LegacyUserConfigRow,
   OwnerClaimOffer,
   OwnerClaimRefusal,
   OwnerConnectionsReseal,
@@ -107,8 +106,7 @@ import {
   CREDENTIAL_ENVELOPE_KEY,
   envelopeStateOf,
   LastAdminError,
-  LEGACY_MASKING_CONFIG_COLLECTION,
-  MASKING_POLICY_META_KEY,
+  RETIRED_USER_STORAGE_COLLECTIONS,
   OwnerClaimConflict,
   PasskeyRegistrationConflict,
   PasskeyRemovalConflict,
@@ -118,8 +116,7 @@ import {
   SettingsConflict,
 } from "../types";
 import { storageLocation } from "@/lib/data-dir";
-import type { MaskingConfig } from "@/lib/data-masking";
-import { legacyRowIsAdmin, parseStoredMaskingPolicyJson } from "@/lib/masking-policy-config";
+import { legacyRowIsAdmin } from "@/lib/masking-policy-config";
 import { logger } from "@/lib/logger";
 import type { DatabaseConnection } from "@/lib/types";
 
@@ -271,7 +268,7 @@ export class LibreDBStorageProvider implements SealableStorageProvider {
   async getAllData(userId: string): Promise<Partial<StorageData>> {
     const result: Partial<StorageData> = {};
     for (const row of this.transact((tx) => rowsOf(tx, userId))) {
-      if (row.collection === LEGACY_MASKING_CONFIG_COLLECTION) continue;
+      if (RETIRED_USER_STORAGE_COLLECTIONS.has(row.collection)) continue;
       try {
         (result as Record<string, unknown>)[row.collection] = JSON.parse(row.data);
       } catch {
@@ -727,35 +724,36 @@ export class LibreDBStorageProvider implements SealableStorageProvider {
     });
   }
 
-  async getMaskingPolicy(): Promise<MaskingConfig | null> {
-    const row = this.transact((tx) => STORAGE_META.get(tx, MASKING_POLICY_META_KEY));
-    if (row === undefined) return null;
-    return parseStoredMaskingPolicyJson(row.value);
+  async getDeploymentMeta(metaKey: string): Promise<string | null> {
+    const row = this.transact((tx) => STORAGE_META.get(tx, metaKey));
+    return row === undefined ? null : row.value;
   }
 
-  async setMaskingPolicy(policy: MaskingConfig): Promise<void> {
+  async setDeploymentMeta(metaKey: string, value: string): Promise<void> {
     this.transact((tx) => {
       STORAGE_META.put(tx, {
-        key: MASKING_POLICY_META_KEY,
-        value: JSON.stringify(policy),
+        key: metaKey,
+        value,
         updated_at: new Date().toISOString(),
       });
     });
   }
 
-  async initializeMaskingPolicy(
-    decide: (legacyRows: readonly LegacyMaskingConfigRow[]) => MaskingPolicyInitDecision,
-  ): Promise<MaskingPolicyInitResult> {
+  async initializeDeploymentMeta<TDecision extends { readonly serialized: string }>(
+    metaKey: string,
+    legacyCollection: string,
+    decide: (legacyRows: readonly LegacyUserConfigRow[]) => TDecision,
+  ): Promise<DeploymentMetaInitResult<TDecision>> {
     return this.transact((tx) => {
-      const existing = STORAGE_META.get(tx, MASKING_POLICY_META_KEY);
+      const existing = STORAGE_META.get(tx, metaKey);
       if (existing !== undefined) {
-        return { outcome: "existing", policy: parseStoredMaskingPolicyJson(existing.value) };
+        return { outcome: "existing", value: existing.value };
       }
 
       const rawRows = [...USER_STORAGE.keys(tx)]
-        .filter(([, collection]) => collection === LEGACY_MASKING_CONFIG_COLLECTION)
+        .filter(([, collection]) => collection === legacyCollection)
         .map((key) => USER_STORAGE.get(tx, ...key)!);
-      const legacyRows: LegacyMaskingConfigRow[] = sorted(rawRows, "user_id").map((row) => ({
+      const legacyRows: LegacyUserConfigRow[] = sorted(rawRows, "user_id").map((row) => ({
         userId: row.user_id,
         data: row.data,
         isAdmin: legacyRowIsAdmin(ACCOUNTS.get(tx, row.user_id)?.role),
@@ -763,11 +761,11 @@ export class LibreDBStorageProvider implements SealableStorageProvider {
 
       const decision = decide(legacyRows);
       STORAGE_META.put(tx, {
-        key: MASKING_POLICY_META_KEY,
-        value: JSON.stringify(decision.policy),
+        key: metaKey,
+        value: decision.serialized,
         updated_at: new Date().toISOString(),
       });
-      return { outcome: "initialized", decision };
+      return { outcome: "initialized", value: decision.serialized, decision };
     });
   }
 

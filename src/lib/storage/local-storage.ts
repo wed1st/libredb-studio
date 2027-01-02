@@ -20,7 +20,6 @@ const COLLECTION_KEYS: Record<string, string> = {
   saved_charts: `${KEY_PREFIX}saved_charts`,
   active_connection_id: `${KEY_PREFIX}active_connection_id`,
   audit_log: `${KEY_PREFIX}audit_log`,
-  threshold_config: `${KEY_PREFIX}threshold_config`,
 };
 
 function isClient(): boolean {
