@@ -135,6 +135,12 @@ cd desktop/src-tauri && cargo test
   entitlements the Node sidecar needs, each with its reason; the minimum system
   version is 13.5, which is what the pinned Node binaries themselves record
   (`otool -l` reports `minos 13.5` for both architectures).
+  The script notarizes and staples the **image** itself. Tauri does that for the
+  `.app` inside it and stops there, but the `.dmg` is the file that is
+  downloaded, so the quarantine flag lands on the image: an image with no ticket
+  of its own is not notarized as far as Gatekeeper is concerned. The gate then
+  validates the ticket on both the image and the app inside it, because Tauri
+  staples the app without checking that the staple worked.
 - **Windows installer:** `scripts/build-desktop-windows.sh` produces
   `libredb-studio-desktop-<version>-windows-x64-setup.exe` with a `.sha256`
   sidecar, built on Windows in Git Bash. The installer is NSIS and installs for
