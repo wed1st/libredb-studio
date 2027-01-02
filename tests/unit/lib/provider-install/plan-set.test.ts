@@ -173,6 +173,22 @@ describe("candidateSet", () => {
     });
   });
 
+  test("the same packages are a candidate where one of them is not kept whole, as an install that keeps the choice", () => {
+    const again = input({ action: "install", name: REDIS, version: "0.1.4" });
+    const repair = candidateSet({ ...again, isRepair: true });
+    expect(repair).toMatchObject({ action: "install", subject: `${REDIS}@0.1.4`, packagesAdded: 0, packageCount: 1 });
+    const choice = [
+      { package: "@libredb/provider-postgres", inUse: true },
+      { package: REDIS, inUse: false },
+    ];
+    const chosen = { version: 4, set: { ...desired([REDIS_014]).set, choice } };
+    const kept = candidateSet({ ...again, desired: chosen, isRepair: true });
+    if ("status" in kept) throw new Error(kept.reason);
+    expect(JSON.parse(kept.document)).toMatchObject({ choice });
+    // Any other refusal stands.
+    expect(candidateSet({ ...input({ action: "remove", name: ACME }), isRepair: true })).toMatchObject({ status: 404 });
+  });
+
   test("a removal drops the package and names it; a bundled name is 409 and a name the set does not hold 404", () => {
     const candidate = candidateSet(input({ action: "remove", name: REDIS }));
     if ("status" in candidate) throw new Error(candidate.reason);

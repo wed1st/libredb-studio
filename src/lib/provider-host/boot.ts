@@ -579,23 +579,29 @@ function refuseBootWithoutDirectory(): false {
   return false;
 }
 
+/** A package a lock holds. */
+export interface PackageOfLock {
+  readonly name: string;
+  readonly version: string;
+}
+
 /**
- * The names of the packages the two locks hold, for what the start decides before it opens the store; no file of a
+ * The packages the two locks hold, by name and version, for what the start decides before it opens the store; no file of a
  * package is read. False after exiting with 1 where admission would: with neither directory set and for a lock refused
  * as a whole.
  */
-export function packagesOfLocks(): { readonly [kind in DirectoryKind]: readonly string[] } | false {
+export function packagesOfLocks(): { readonly [kind in DirectoryKind]: readonly PackageOfLock[] } | false {
   const directories = { bundled: bundledProvidersDirectory(), operator: providersDirectory() };
   if (directories.bundled === null && directories.operator === null) return refuseBootWithoutDirectory();
-  const names: Record<DirectoryKind, readonly string[]> = { bundled: [], operator: [] };
+  const packages: Record<DirectoryKind, readonly PackageOfLock[]> = { bundled: [], operator: [] };
   for (const kind of ["bundled", "operator"] as const) {
     const directory = directories[kind];
     if (directory === null) continue;
     const text = providersLock.readLockText(directory, kind === "bundled");
     if (!text.read) return refuseBoot(text.refusal, kind);
-    names[kind] = text.entries.map(({ name }) => name);
+    packages[kind] = text.entries.map(({ name, version }) => ({ name, version }));
   }
-  return names;
+  return packages;
 }
 
 /**

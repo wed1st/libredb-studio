@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { platformTimeoutMs } from "../../helpers/platform-timeout";
 import { howItFailed } from "../../helpers/spawn-outcome";
 
 /**
@@ -15,7 +16,10 @@ import { howItFailed } from "../../helpers/spawn-outcome";
  * after a key rotation.
  */
 
-const nodeSqliteProbe = spawnSync("node", ["-e", "require('better-sqlite3'); process.exit(0)"], { timeout: 30_000 });
+// A Windows runner is several times slower for up to 45 seconds of some runs, which a 3 second child outlasts at 30.
+const CHILD_MS = platformTimeoutMs(40_000);
+
+const nodeSqliteProbe = spawnSync("node", ["-e", "require('better-sqlite3'); process.exit(0)"], { timeout: CHILD_MS });
 const nodeBetterSqliteTestable = nodeSqliteProbe.status === 0;
 if (!nodeBetterSqliteTestable) {
   console.warn("Skipping the real-file credential-encryption test: `node` cannot load better-sqlite3 here");
@@ -65,13 +69,13 @@ describe.skipIf(!nodeBetterSqliteTestable)(
           "--outfile",
           bundlePath,
         ],
-        { timeout: 30_000 },
+        { timeout: CHILD_MS },
       );
       if (build.status !== 0) {
         throw new Error(`bun build ${howItFailed(build)}: ${build.stderr?.toString()}`);
       }
 
-      const run = spawnSync("node", [bundlePath, dbPath, resolve(import.meta.dir, "../../..")], { timeout: 30_000 });
+      const run = spawnSync("node", [bundlePath, dbPath, resolve(import.meta.dir, "../../..")], { timeout: CHILD_MS });
       if (run.status !== 0) {
         throw new Error(`node harness ${howItFailed(run)}: ${run.stderr?.toString() || run.stdout?.toString()}`);
       }
@@ -98,6 +102,7 @@ describe.skipIf(!nodeBetterSqliteTestable)(
       expect(report.singleEnginePlaintextInFile).toBe(false);
       expect(report.singleEngineKeyPairSealed).toBe(true);
       expect(report.singleEngineReadsBackAsWritten).toBe(true);
-    }, 60_000);
+      // Above the bounds of its two children together, on Windows too.
+    }, 180_000);
   },
 );

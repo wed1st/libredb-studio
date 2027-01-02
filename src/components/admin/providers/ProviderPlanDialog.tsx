@@ -24,7 +24,7 @@ import type { PlanAnswer, PlanReportPackage } from "./screen-types";
 /**
  * A plan before it is applied: what the installer's trial found, the claims the set leaves restrictive, what the
  * restart that installs it costs and, for a removal, the connections it leaves without an engine, or that none goes away
- * since Studio ships the package. A package of the set that Studio ships is shown as not installed. The dialog is the
+ * since Studio ships the package. A plan made with the catalog Studio keeps, while npm did not answer, says so. A package of the set that Studio ships is shown as not installed. The dialog is the
  * confirmation: Apply writes the next set version, disabled for a trial that refused the set and for a plan past its
  * expiry, and a removal that names any connection, or cannot tell, asks for the package's short name typed first. A
  * refused apply stays here, next to the button, with "Plan again" where planning again is what fixes it.
@@ -85,7 +85,7 @@ export function ProviderPlanDialog({
   onReplan: () => void;
   onClose: () => void;
 }) {
-  const { plan, report, claims, restartCost, removal } = answer;
+  const { plan, report, claims, restartCost, removal, catalogKept } = answer;
   const [busy, setBusy] = useState(false);
   const [refused, setRefused] = useState<ScreenFailure | null>(null);
   const [typed, setTyped] = useState(false);
@@ -144,7 +144,13 @@ export function ProviderPlanDialog({
             )}
           </DialogDescription>
         </DialogHeader>
-        <div className="space-y-5">
+        <div className="min-w-0 space-y-5">
+          {catalogKept && (
+            <p className="text-sm text-warning">
+              npm did not answer, so Studio used the provider catalog it kept. A package withdrawn since then is not
+              known here.
+            </p>
+          )}
           {replacesFailed !== null && (
             <p className="text-sm text-warning">
               This revert replaces the desired set whose install failed at boot, digest{" "}

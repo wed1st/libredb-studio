@@ -55,6 +55,14 @@ describe("ProviderPlanDialog", () => {
     await waitFor(() => expect(props.onApply).toHaveBeenCalledTimes(1));
   });
 
+  test("says when the plan was made with the catalog Studio keeps, and only then", () => {
+    const sentence =
+      "npm did not answer, so Studio used the provider catalog it kept. A package withdrawn since then is not known here.";
+    expect(renderDialog(planAnswer()).getByRole("dialog").textContent).not.toContain("npm did not answer");
+    cleanup();
+    expect(renderDialog(planAnswer({ catalogKept: true })).getByRole("dialog").textContent).toContain(sentence);
+  });
+
   /** The package of the set Studio ships, as the trial states it. */
   const SHIPPED = {
     ...planAnswer().report.packages[0]!,

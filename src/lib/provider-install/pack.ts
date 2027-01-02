@@ -171,6 +171,19 @@ export function readPack(bytes: Uint8Array): ProviderPack | PackRefusal[] {
   return refusals.list;
 }
 
+/**
+ * The pack of `catalog` and `packages`, each of which is known to be the archive a set pins, or null where the reader
+ * would refuse it: for a catalog it does not take, for archives over their cap, or for a file over its own, which a
+ * catalog's proof can make it.
+ */
+export function usablePack(catalog: PackCatalog, packages: readonly PackPackage[]): ProviderPack | null {
+  const refusals = new Refusals();
+  readCatalog(catalog, refusals);
+  const pack = { catalog, packages };
+  if (refusals.list.length > 0 || packArchiveBytes(pack) > PACK_ARCHIVES_CAP) return null;
+  return Buffer.byteLength(packText(pack)) <= PACK_FILE_CAP ? pack : null;
+}
+
 /** The text of the file that holds `pack`: one line, since most of it is archives. */
 export function packText(pack: ProviderPack): string {
   const { catalog, packages } = pack;

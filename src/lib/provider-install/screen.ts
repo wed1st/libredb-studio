@@ -12,7 +12,9 @@
  *   claims and grant row (./grant-claims.ts), the restart cost (./restart-cost.ts) and, for a removal, the connections
  *   it leaves without an engine (./removal-warning.ts), null for a package Studio ships, whose engines stay. A trial
  *   that did not run to its end is answered and not stored, one the client cancelled by no longer waiting (the
- *   request's signal) included.
+ *   request's signal) included. The packages a passed trial used are written into the store with the plan. A plan of the
+ *   packages the desired set holds is one only while the store does not keep one of them whole. A removal and a revert go
+ *   on with the catalog the store keeps while the registry does not answer, and the answer says so (`catalogKept`).
  * - `applyAnswer`: a stored plan applied by the store's compare and set as the next set version. A removal is applied
  *   only through DELETE with its plan (`removal` names the package), any other plan only through the apply route.
  * - `installStatus`: the `install` member of GET /api/admin/providers: off mode with its reason, or store mode with the
@@ -48,16 +50,17 @@ import { reportClaims } from "./grant-claims";
 import type { InstallerChildRequest, InstallerChildRun } from "./installer-child";
 import { ADMISSION_MODULE, type InstallerProblem } from "./installer-files";
 import { type ProviderInstallFailure, providerInstallConfig, providerInstallOutcome } from "./install-outcome";
+import { notKept } from "./kept-set";
 import { compareVersions } from "./package-rules";
-import { candidateSet, type Candidate, type PlanRequest, readPlanRequest } from "./plan-set";
+import { candidateSet, type Candidate, type CandidateInput, type PlanRequest, readPlanRequest } from "./plan-set";
 import { removalWarning, type SeededConnection } from "./removal-warning";
 import { replicaFailure } from "./replica-report";
 import { type InstallReport, readInstallReport, type RunRefusal } from "./report";
 import { RECENT_REPLICA_MS, type RestartFacts, restartCost } from "./restart-cost";
 import { installUnavailable } from "./screen-guard";
-import { type CatalogRead, readCatalog, runTrial } from "./screen-runs";
+import { type CatalogRead, readCatalog, readKeptCatalog, runTrial } from "./screen-runs";
 import { INSTALL_UNAVAILABLE_SENTENCES, type InstallUnavailableReason } from "./screen-sentences";
-import type { SetVersionContent } from "./set";
+import type { ProviderSetPackage, SetVersionContent } from "./set";
 import { readStoredSet, refusedPlace, type StoredSetRefusal } from "./stored-set";
 
 /** How long a plan may be applied after it is made. */
@@ -386,6 +389,20 @@ async function revertSet(
   return storedSet(row);
 }
 
+/**
+ * The catalog the store keeps, for a plan whose packages are none of the newest catalog's, when the registry did not
+ * answer with `newest`; null for an install, which takes a row of the newest one, and without a kept catalog.
+ */
+async function catalogInItsPlace(
+  newest: CatalogRead & { ok: false },
+  request: PlanRequest,
+  config: ProviderInstallConfig,
+  deps: ScreenDependencies,
+) {
+  const isUnanswered = newest.reason === "catalog-registry-failed" || newest.reason === "catalog-timeout";
+  return request.action !== "install" && isUnanswered ? readKeptCatalog(config, deps) : null;
+}
+
 /** POST /api/admin/providers/plans; see the module's docblock. */
 export async function planAnswer(
   body: unknown,
@@ -409,16 +426,26 @@ export async function planAnswer(
   if (revertTo !== null && "status" in revertTo) return revertTo;
   const unrunnable = installerRefusal(mode.config, deps);
   if (unrunnable !== null) return unrunnable;
-  const catalog = await readCatalog(mode.config, deps);
+  const newest = await readCatalog(mode.config, deps);
+  const kept = newest.ok ? null : await catalogInItsPlace(newest, request, mode.config, deps);
+  const catalog = kept ?? newest;
   if (!catalog.ok) return catalogFailure(catalog, mode.config);
   const bundledNames = new Set(bundledVersions(deps).keys());
-  const candidate = candidateSet({
+  const isInstalled = ({ name }: ProviderSetPackage) => !bundledNames.has(name);
+  const input: CandidateInput = {
     request,
     desired,
     catalog: catalog.report,
     bundledNames,
     ...(revertTo === null ? {} : { revertTo }),
-  });
+  };
+  let candidate = candidateSet(input);
+  if ("status" in candidate && candidate.reason === "no-change" && desired !== null) {
+    const held = desired.set.packages.filter(isInstalled);
+    if (notKept(await store.readKeptPackages(held), held).length > 0) {
+      candidate = candidateSet({ ...input, isRepair: true });
+    }
+  }
   if ("status" in candidate) {
     const { status, reason, error, ...extra } = candidate;
     return refusal(status, reason, error, extra);
@@ -427,7 +454,13 @@ export async function planAnswer(
   const read = readStoredSet(candidate);
   if (Array.isArray(read)) return refusedSet("The next start would refuse the planned set", read);
   const removal = await removalOf(candidate, catalog, store, bundledNames, deps);
-  const trial = await runTrial(mode.config, candidate.trial.document, deps, signal);
+  const trial = await runTrial(
+    mode.config,
+    candidate.trial.document,
+    read.set.packages.filter(isInstalled),
+    deps,
+    signal,
+  );
   if (trial.kind === "busy") {
     return refusal(409, "trial-running", "A trial is running on this replica; plan again once it has ended.");
   }
@@ -479,7 +512,12 @@ export async function planAnswer(
     createdAt: now.toISOString(),
     expiresAt: new Date(now.getTime() + PLAN_LIFETIME_MS).toISOString(),
   };
-  await store.writeProviderPlan(plan, new Date(now.getTime() - PLAN_PURGE_AFTER_MS).toISOString());
+  await store.writeProviderPlan(
+    plan,
+    new Date(now.getTime() - PLAN_PURGE_AFTER_MS).toISOString(),
+    report.outcome === "would-write" ? trial.kept : [],
+    trial.heldCatalog,
+  );
   audit({
     action: "plan",
     target: plan.subject,
@@ -496,6 +534,7 @@ export async function planAnswer(
       claims,
       restartCost: cost,
       removal,
+      catalogKept: kept !== null,
     },
   };
 }

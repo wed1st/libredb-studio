@@ -6,7 +6,7 @@ import { Spinner } from "@/components/ui/spinner";
 
 /**
  * The wait for a plan's trial: the plans request waits for the installer's trial, and for a catalog read first when the
- * replica's is older than five minutes, each bounded at 120 s (docs/API_DOCS.md). Cancel aborts the request, and the
+ * replica's is older than five minutes, each bounded at 150 s (docs/PROVIDER_HOST.md). Cancel aborts the request, and the
  * server, which aborts a request's signal when its client disconnects, kills the trial's child and stores nothing.
  * The live status says what is tried and how long a trial takes, so a screen reader announces it once and again only
  * when the plan changes; the seconds waited are counted beside it, outside the live region, so no tick is announced.
@@ -39,7 +39,7 @@ export function PendingPlan({
             <span className="block text-fg-muted">
               {" "}
               A trial takes about 4 to 8 seconds for ten packages and up to 33 seconds for 38; when the catalog is read
-              first, the server waits up to four minutes.
+              first, the server waits up to three minutes.
             </span>
           </output>
           <span data-testid="provider-plan-elapsed" className="block text-xs text-fg-subtle tabular-nums">

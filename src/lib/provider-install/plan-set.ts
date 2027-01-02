@@ -14,7 +14,9 @@
  * the action, since the installer reads the newest catalog on every run anyway. A package whose version is below the
  * desired set's of its name needs `confirmDowngrade`, else 409 `downgrade-unconfirmed` naming each, and the candidate
  * states `"downgrade": true` on it; no other package states it. Packages equal to the desired set's, by name and version,
- * are 409 `no-change`. A package of the set that Studio ships stays in every candidate until it is removed, and is counted
+ * are 409 `no-change`, unless the caller says that the server store does not keep one of them whole (`isRepair`): then the
+ * plan is a candidate that changes nothing but the catalog it pins, tried and applied as any other, which writes the
+ * packages into the store again. A package of the set that Studio ships stays in every candidate until it is removed, and is counted
  * in none, since the installer leaves it out.
  *
  * Over a desired version that holds a choice of engines the candidate holds one too, its entries changed with the
@@ -75,6 +77,8 @@ export interface CandidateInput {
   readonly bundledNames: ReadonlySet<string>;
   /** The older set a revert takes its packages from. */
   readonly revertTo?: PlannedOver;
+  /** Whether a package of the desired set is not kept whole, so that a plan of the same packages is one. */
+  readonly isRepair?: boolean;
 }
 
 /** Whether `value` holds exactly the keys `required` and at most `optional` besides. */
@@ -129,11 +133,11 @@ function changed(
     if (!row.installable) {
       return { status: 409, reason: "not-installable", error: `${id} cannot be installed here.`, reasons: row.reasons };
     }
-    const held = current.some((pkg) => pkg.name === request.name);
+    const isHeldOtherwise = current.some((pkg) => pkg.name === request.name && pkg.version !== request.version);
     const added = { name: request.name, version: request.version, integrity: row.row.integrity, downgrade: false };
     return {
       packages: [...current.filter((pkg) => pkg.name !== request.name), added],
-      action: held ? "upgrade" : "install",
+      action: isHeldOtherwise ? "upgrade" : "install",
       subject: id,
     };
   }
@@ -186,11 +190,12 @@ export function candidateSet(input: CandidateInput): Candidate | PlanRefusal {
   const packages = [...result.packages].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   const same = (pkg: ProviderSetPackage) =>
     current.some((held) => held.name === pkg.name && held.version === pkg.version);
-  if (packages.length === current.length && packages.every(same)) {
+  const isSame = packages.length === current.length && packages.every(same);
+  if (isSame && input.isRepair !== true) {
     return { status: 409, reason: "no-change", error: "The plan holds the packages the desired provider set holds." };
   }
   const held = input.desired?.set.choice ?? null;
-  const choice = held === null ? null : changedChoice(input, held, current, packages);
+  const choice = held === null || isSame ? held : changedChoice(input, held, current, packages);
   if (choice !== null && !choice.some((entry) => entry.inUse)) {
     const then = input.request.action === "revert" ? `go back to ${result.subject}` : "remove this package";
     return {

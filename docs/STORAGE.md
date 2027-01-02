@@ -230,7 +230,7 @@ The role in `STORAGE_POSTGRES_URL` needs:
 |-----------|-----|
 | `CREATE` on the schema | Every start runs `CREATE TABLE IF NOT EXISTS`, and PostgreSQL checks this privilege even when the table exists; the re-seal also creates its backup tables with it |
 | `REFERENCES` on `accounts` | The foreign keys of the passkey tables, only while Studio creates those tables itself |
-| `SELECT`, `INSERT`, `UPDATE`, `DELETE` on the twelve tables | Reading and writing them; `UPDATE` also covers the `LOCK TABLE ... IN EXCLUSIVE MODE` Studio takes while it applies a provider set, saves settings, writes an owner claim or re-seals the store |
+| `SELECT`, `INSERT`, `UPDATE`, `DELETE` on the thirteen tables | Reading and writing them; `UPDATE` also covers the `LOCK TABLE ... IN EXCLUSIVE MODE` Studio takes while it writes or applies a provider plan, keeps provider packages, saves settings, writes an owner claim or re-seals the store |
 
 A role that owns the tables it created has the data privileges already.
 A role that does not own the schema needs `CREATE` granted on it, since a default `public` schema of PostgreSQL 15 or later grants other roles none.
@@ -243,7 +243,7 @@ GRANT CREATE ON SCHEMA public TO libredb_app;
 GRANT SELECT, INSERT, UPDATE, DELETE ON
   storage_meta, user_storage, accounts,
   passkey_users, passkey_credentials, passkey_spent_challenges,
-  provider_set_versions, provider_set_plans, provider_replicas,
+  provider_set_versions, provider_set_plans, provider_replicas, provider_packages,
   storage_owner_claims,
   settings_versions, settings_secrets
 TO libredb_app;
@@ -281,7 +281,7 @@ It holds no first choice of engines either, so every engine is in use.
 | `user_storage` | One row per user and collection, the collection as JSON; history keeps 500 entries, schema snapshots 50, the audit log 1000 |
 | `accounts` | Local email and password accounts ([Accounts](#accounts)) |
 | `passkey_users`, `passkey_credentials`, `passkey_spent_challenges` | Passkeys ([PASSKEYS.md](PASSKEYS.md)) |
-| `provider_set_versions`, `provider_set_plans`, `provider_replicas` | The deployment's provider set ([The provider set tables](#the-provider-set-tables)) |
+| `provider_set_versions`, `provider_set_plans`, `provider_replicas`, `provider_packages` | The deployment's provider set and its packages ([The provider set tables](#the-provider-set-tables)) |
 | `storage_owner_claims` | Whose the rows filed under an earlier key are ([The owner claims table](#the-owner-claims-table)) |
 | `settings_versions`, `settings_secrets` | The deployment's settings ([The settings tables](#the-settings-tables)) |
 
@@ -377,6 +377,16 @@ CREATE TABLE IF NOT EXISTS provider_replicas (
   detail          TEXT,
   booted_at       TEXT NOT NULL,
   seen_at         TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS provider_packages (
+  name      TEXT NOT NULL,
+  version   TEXT NOT NULL,
+  integrity TEXT NOT NULL,
+  archive   TEXT NOT NULL,
+  proof     TEXT,
+  engines   TEXT NOT NULL,
+  kept_at   TEXT NOT NULL,
+  PRIMARY KEY (name, version)
 );
 
 CREATE TABLE IF NOT EXISTS storage_owner_claims (
@@ -493,6 +503,16 @@ CREATE TABLE IF NOT EXISTS provider_replicas (
   booted_at       TEXT NOT NULL,
   seen_at         TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS provider_packages (
+  name      TEXT NOT NULL,
+  version   TEXT NOT NULL,
+  integrity TEXT NOT NULL,
+  archive   TEXT NOT NULL,
+  proof     TEXT,
+  engines   TEXT NOT NULL,
+  kept_at   TEXT NOT NULL,
+  PRIMARY KEY (name, version)
+);
 
 CREATE TABLE IF NOT EXISTS storage_owner_claims (
   legacy_key     TEXT NOT NULL,
@@ -525,17 +545,35 @@ Timestamps outside `storage_meta` and `user_storage` are ISO-8601 text on both e
 
 ### The provider set tables
 
-The provider set is the list of provider packages the whole deployment installs from the npm registry ([PROVIDER_HOST.md](PROVIDER_HOST.md#installing-from-the-admin-screen)) and which engines are in use ([PROVIDER_HOST.md](PROVIDER_HOST.md#choosing-the-engines)), both decided under Admin, Engines.
+The provider set is the list of provider packages the whole deployment installs, each downloaded from the npm registry once and kept in the store ([PROVIDER_HOST.md](PROVIDER_HOST.md#installing-from-the-admin-screen)), and which engines are in use ([PROVIDER_HOST.md](PROVIDER_HOST.md#choosing-the-engines)), both decided under Admin, Engines.
 Every server store creates the tables; local mode has no server store, so nothing can be installed or chosen there.
 
 - `provider_set_versions` only grows: each apply and each saved choice writes the version above the highest, and the highest is the one the deployment wants.
   In a store a start creates from nothing, version 1 is the list a new server begins with ([PROVIDER_HOST.md](PROVIDER_HOST.md#the-engines-a-new-server-begins-with)), written in the transaction that creates the tables.
 - `provider_set_plans` holds candidate sets not yet applied; expired plans are deleted as new ones are written.
 - `provider_replicas` holds one row per server process whose start asked the store, by host name, with what it runs and its state; rows not seen for a day are deleted.
+- `provider_packages` holds the packages themselves, one row for each name and version, and one row for the provider catalog they were checked against.
 
-The boot trusts these rows for nothing beyond the names and versions: it reads each document again, refuses a row whose digest is not its document's, and verifies every package as it verifies a set from Helm values.
+The boot trusts these rows for nothing beyond the names and versions: it reads each document again, refuses a row whose digest is not its document's, and verifies every package as it verifies a set from Helm values, a kept one as one it downloads.
 A Studio of 2.9.0 or older with the installer on refuses a version that holds a choice and serves the packages it ships; with the installer off it does not read these tables.
 A downgrade leaves the rows in place, and the next upgrade follows the newest version again.
+A Studio that does not know `provider_packages` neither reads nor changes it and downloads the packages at every start.
+
+#### The kept packages
+
+A row of `provider_packages` holds the published archive in Base64, the `sha512` the set names it by, the engines its manifest declares with the products they work with, and, for the catalog, the attestations document that proves it.
+Studio writes the packages of a plan in the transaction that writes the plan, and what a start downloaded after that start.
+A row that is missing or changed is downloaded and written again at the next start; until the registry answers, that start serves the packages Studio ships.
+
+Studio deletes a package when a plan is made or applied and nothing needs it any more:
+
+- the newest version of the set, the version before the last change of packages, and every plan that can still be applied keep theirs, so one step back needs no registry;
+- when Studio cannot read one of those documents, it deletes nothing;
+- the catalog stays, and only a newer one takes its place, or any where the kept one did not verify.
+
+LibreDB holds its store in memory, so there each kept package takes its size in the server's memory too.
+Base64 makes an archive a third larger, and the archives of one set have at most 32 MiB together before that.
+The table can be emptied with `DELETE FROM provider_packages` while the registry can be reached; the next start fills it again.
 
 ### The settings tables
 
@@ -1024,6 +1062,7 @@ BEGIN;
 DELETE FROM settings_secrets;
 DELETE FROM settings_versions;
 DELETE FROM storage_owner_claims;
+DELETE FROM provider_packages;
 DELETE FROM provider_replicas;
 DELETE FROM provider_set_plans;
 DELETE FROM provider_set_versions;
@@ -1042,6 +1081,7 @@ INSERT INTO passkey_spent_challenges SELECT * FROM passkey_spent_challenges_pre_
 INSERT INTO provider_set_versions SELECT * FROM provider_set_versions_pre_reseal_<stamp>;
 INSERT INTO provider_set_plans SELECT * FROM provider_set_plans_pre_reseal_<stamp>;
 INSERT INTO provider_replicas SELECT * FROM provider_replicas_pre_reseal_<stamp>;
+INSERT INTO provider_packages SELECT * FROM provider_packages_pre_reseal_<stamp>;
 INSERT INTO storage_owner_claims SELECT * FROM storage_owner_claims_pre_reseal_<stamp>;
 INSERT INTO settings_versions SELECT * FROM settings_versions_pre_reseal_<stamp>;
 INSERT INTO settings_secrets SELECT * FROM settings_secrets_pre_reseal_<stamp>;

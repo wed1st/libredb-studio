@@ -200,7 +200,7 @@ The server names a host itself as a default, and in one more case:
 
 - With no `LLM_API_URL`, OpenAI's or Google's own endpoint for that provider, and `localhost` for `ollama`.
 - With no address set for the Kubernetes API, `https://kubernetes.default.svc`, the one inside the cluster.
-- With `LIBREDB_PROVIDER_INSTALL=store`, the server downloads the provider packages of its set from `https://registry.npmjs.org` ([PROVIDER_HOST.md](PROVIDER_HOST.md#installing-from-the-admin-screen)).
+- With `LIBREDB_PROVIDER_INSTALL=store`, the server downloads the provider packages of its set that its store does not keep from `https://registry.npmjs.org` ([PROVIDER_HOST.md](PROVIDER_HOST.md#installing-from-the-admin-screen)).
   No setting names another registry; a proxy can lead to a mirror.
 
 The npx launcher downloads the release and its checksums from GitHub once per version, before the server exists (`releaseDownloadUrl` in `bin/lib/launcher-utils.mjs`).

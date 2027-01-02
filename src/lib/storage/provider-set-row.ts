@@ -1,4 +1,5 @@
 import {
+  type KeptPackage,
   PROVIDER_SET_ACTIONS,
   type ProviderSetAction,
   type ProviderSetHistoryRow,
@@ -15,7 +16,7 @@ import {
 } from "./types";
 
 /**
- * The rows of the three provider set tables as both drivers return them, and the one reading of the `connections` rows
+ * The rows of the four provider set tables as both drivers return them, and the one reading of the `connections` rows
  * the removal warning takes. A value this version does not know (an action, a state, a version that is no positive
  * integer) throws by name: a row written by a newer version or by hand is never read as one this version understands.
  * For a row of `provider_set_versions` the error is a `ProviderSetRowError` with the row's number, which tells a row that
@@ -61,11 +62,24 @@ export interface ReplicaRow {
   seen_at: string;
 }
 
+/** Columns of `provider_packages`. */
+export interface KeptPackageRow {
+  name: string;
+  version: string;
+  integrity: string;
+  archive: string;
+  proof: string | null;
+  engines: string;
+  kept_at: string;
+}
+
 export const SET_SUMMARY_COLUMNS = "version, digest, author, action, subject, created_at";
 export const SET_VERSION_COLUMNS = `${SET_SUMMARY_COLUMNS}, document`;
 export const PLAN_COLUMNS =
   "id, base_version, document, digest, action, subject, report, author, created_at, expires_at";
 export const REPLICA_COLUMNS = "replica, running_version, running_digest, state, detail, booted_at, seen_at";
+
+export const KEPT_PACKAGE_COLUMNS = "name, version, integrity, archive, proof, engines, kept_at";
 
 /** Makes the error of a row that is refused from its sentence. */
 type RowRefusal = (message: string) => Error;
@@ -195,6 +209,28 @@ export function planValues(plan: StoredProviderPlan): (string | number)[] {
     plan.createdAt,
     plan.expiresAt,
   ];
+}
+
+export function keptPackageFromRow(row: KeptPackageRow): KeptPackage {
+  const { name, version, integrity, archive, proof, engines } = row;
+  return { name, version, integrity, archive, proof, engines, keptAt: row.kept_at };
+}
+
+/** The package's columns in `KEPT_PACKAGE_COLUMNS` order, as every store writes them. */
+export function keptPackageValues(kept: KeptPackage): (string | null)[] {
+  return [kept.name, kept.version, kept.integrity, kept.archive, kept.proof, kept.engines, kept.keptAt];
+}
+
+/**
+ * The statement both SQL stores keep a package with, `values` their placeholders: a row that is the same but for its
+ * time stays as it is.
+ */
+export function keepPackageSql(table: string, values: string): string {
+  return `INSERT INTO ${table} AS held (${KEPT_PACKAGE_COLUMNS}) VALUES (${values})
+       ON CONFLICT (name, version) DO UPDATE SET integrity = excluded.integrity, archive = excluded.archive,
+         proof = excluded.proof, engines = excluded.engines, kept_at = excluded.kept_at
+       WHERE held.integrity IS DISTINCT FROM excluded.integrity OR held.archive IS DISTINCT FROM excluded.archive
+         OR held.proof IS DISTINCT FROM excluded.proof OR held.engines IS DISTINCT FROM excluded.engines`;
 }
 
 function textOrNull(record: Record<string, unknown>, key: string): string | null {

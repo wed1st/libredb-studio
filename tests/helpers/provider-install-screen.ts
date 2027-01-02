@@ -10,10 +10,14 @@ import * as fs from "node:fs";
 import path from "node:path";
 import * as realAuth from "@/lib/auth";
 import type { InstallerChildRequest, InstallerChildRun } from "@/lib/provider-install/installer-child";
+import { CATALOG_PACKAGE } from "@/lib/provider-install/package-rules";
 import { CATALOG_REPORT_SCHEMA, INSTALL_REPORT_SCHEMA } from "@/lib/provider-install/report";
 import type { ScreenDependencies } from "@/lib/provider-install/screen";
 import { choiceDocument, type EngineEntry, providerSetDigest } from "@/lib/provider-install/set";
+import { packagesNeeded, replacesCatalog } from "@/lib/storage/kept-packages";
 import {
+  type KeptPackage,
+  type PackageKey,
   ProviderSetConflict,
   ProviderSetRowError,
   type ProviderSetSave,
@@ -185,6 +189,8 @@ export class FakeProviderSetStore implements ProviderSetStore {
   readonly versions: ProviderSetVersion[] = [];
   readonly plans = new Map<string, StoredProviderPlan>();
   readonly replicas = new Map<string, StoredReplica>();
+  /** The kept packages by name and version. */
+  readonly kept = new Map<string, KeptPackage>();
   connections: StoredConnectionEngines = { connections: [], unreadable: [] };
   /** The versions whose row holds an action this build does not know, which the real stores refuse by name. */
   readonly damaged = new Set<number>();
@@ -211,10 +217,17 @@ export class FakeProviderSetStore implements ProviderSetStore {
     return row === undefined ? null : this.readable(row);
   }
 
-  async writeProviderPlan(plan: StoredProviderPlan, purgeExpiredBefore: string) {
+  async writeProviderPlan(
+    plan: StoredProviderPlan,
+    purgeExpiredBefore: string,
+    kept: readonly KeptPackage[],
+    unproven?: string,
+  ) {
     for (const [id, stored] of this.plans) if (stored.expiresAt < purgeExpiredBefore) this.plans.delete(id);
     if (this.plans.has(plan.id)) throw new Error("duplicate plan id");
     this.plans.set(plan.id, plan);
+    await this.keepPackages(kept, unproven);
+    this.deleteUnneeded(plan.createdAt);
   }
 
   async readProviderPlan(id: string) {
@@ -227,7 +240,35 @@ export class FakeProviderSetStore implements ProviderSetStore {
     if (plan.expiresAt <= now) throw new ProviderSetConflict("plan-expired");
     const row = await this.saveProviderSet({ ...plan, author, now });
     this.plans.delete(id);
+    this.deleteUnneeded(now);
     return row;
+  }
+
+  async readKeptPackages(wanted: readonly PackageKey[]) {
+    const ids = new Set(wanted.map(({ name, version }) => `${name}@${version}`));
+    return [...this.kept].filter(([id, row]) => row.name === CATALOG_PACKAGE || ids.has(id)).map(([, row]) => row);
+  }
+
+  async keepPackages(rows: readonly KeptPackage[], unproven?: string) {
+    for (const row of rows) {
+      if (row.name === CATALOG_PACKAGE) {
+        const held = [...this.kept].find(([, each]) => each.name === row.name && each.version !== row.version);
+        if (!replacesCatalog(held?.[1].version, row.version, unproven)) continue;
+        if (held !== undefined) this.kept.delete(held[0]);
+      }
+      this.kept.set(`${row.name}@${row.version}`, row);
+    }
+  }
+
+  private deleteUnneeded(now: string) {
+    const plans = [...this.plans.values()].filter((plan) => plan.expiresAt > now);
+    const needed = packagesNeeded(
+      this.versions.toReversed().map((row) => row.document),
+      plans.map((plan) => plan.document),
+    );
+    if (needed === null) return;
+    const stays = new Set(needed.packages.map(({ name, version }) => `${name}@${version}`));
+    for (const [id, row] of this.kept) if (row.name !== CATALOG_PACKAGE && !stays.has(id)) this.kept.delete(id);
   }
 
   async saveProviderSet(save: ProviderSetSave) {
@@ -292,7 +333,7 @@ export function screenDependencies(store: FakeProviderSetStore, now = new Date("
     runInstaller: async (request) => {
       requests.push(request);
       const { report, run } = request.command === "catalog" ? script.catalog() : script.trial(flag(request, "--set"));
-      if (report !== undefined) fs.writeFileSync(flag(request, "--report"), JSON.stringify(report));
+      if (report !== undefined) fs.writeFileSync(request.report, JSON.stringify(report));
       return { code: 0, signal: null, timedOut: false, cancelled: false, stdout: "", stderr: "", ...run };
     },
     now: () => clock.now,

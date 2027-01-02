@@ -4,12 +4,14 @@
  * Framework-neutral on purpose, like ./passkey-store-contract.ts: plain async functions over a store factory, asserting
  * with node:assert/strict only, so tests/unit/lib/storage/providers/sqlite-provider-set.test.ts runs each case under
  * bun:test and tests/live/provider-set-store-postgres.ts runs the identical list against a real PostgreSQL. Each case
- * opens its own store, which the factory hands over with the three provider set tables and every `connections` row
+ * opens its own store, which the factory hands over with the four provider set tables and every `connections` row
  * empty.
  */
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
+import { choiceDocument, installDocument } from "@/lib/provider-install/set";
 import {
+  type KeptPackage,
   ProviderSetConflict,
   type ProviderSetConflictReason,
   ProviderSetRowError,
@@ -23,6 +25,8 @@ export interface ProviderSetContractStore {
   provider: ServerStorageProvider;
   /** Another provider on the same store, over its own connection, closed with the store. */
   peer(): Promise<ServerStorageProvider>;
+  /** Every row of `provider_packages`, read past the provider. */
+  keptPackages(): Promise<Record<string, unknown>[]>;
   /** Insert one row into `table` as given, past the provider, as a writer outside Studio would. */
   insertRaw(table: string, row: Record<string, string | number | null>): Promise<void>;
   close(): Promise<void>;
@@ -101,6 +105,73 @@ function replica(fields: Partial<StoredReplica> = {}): StoredReplica {
   };
 }
 
+const sha512 = (c: string): string => `sha512-${c.repeat(85)}A==`;
+
+/** A kept package, `redis` its short name; its archive differs with its version. */
+function kept(short: string, version: string, fields: Partial<KeptPackage> = {}): KeptPackage {
+  return {
+    name: `@libredb/provider-${short}`,
+    version,
+    integrity: sha512("A"),
+    archive: Buffer.from(`${short} ${version}`).toString("base64"),
+    proof: null,
+    engines: JSON.stringify([{ id: short, name: short, products: [short] }]),
+    keptAt: T0,
+    ...fields,
+  };
+}
+
+/** A kept catalog. */
+function keptCatalog(version: string, fields: Partial<KeptPackage> = {}): KeptPackage {
+  return kept("catalog", version, { proof: '{"attestations":[]}', engines: "[]", ...fields });
+}
+
+/** A document that pins `held`, short names and versions, of the second form when it says whether they are in use. */
+function setOf(held: Readonly<Record<string, string>>, inUse?: boolean): string {
+  const packages = Object.entries(held)
+    .map(([short, version]) => ({
+      name: `@libredb/provider-${short}`,
+      version,
+      integrity: sha512("A"),
+      downgrade: false,
+    }))
+    .sort((a, b) => (a.name < b.name ? -1 : 1));
+  const catalog = packages.length === 0 ? null : { version: "1.3.0", integrity: sha512("C") };
+  if (inUse === undefined) {
+    return installDocument({ catalog: { version: "1.3.0", integrity: sha512("C") }, packages, choice: null }).document;
+  }
+  const choice = [
+    { package: "@libredb/provider-postgres", inUse: true },
+    ...packages.map(({ name }) => ({ package: name, inUse })),
+  ];
+  return choiceDocument({ catalog, packages, choice }).document;
+}
+
+/** The short name and version of every kept row, sorted. */
+async function keptIds(store: ProviderSetContractStore): Promise<string[]> {
+  const rows = await store.keptPackages();
+  return rows.map((row) => `${String(row.name).slice("@libredb/provider-".length)} ${String(row.version)}`).sort();
+}
+
+/** Plans and applies `held` over `baseVersion`, with a kept row for each of its packages. */
+async function install(
+  provider: ServerStorageProvider,
+  baseVersion: number,
+  held: Readonly<Record<string, string>>,
+): Promise<void> {
+  const made = plan({ baseVersion, document: setOf(held), expiresAt: LATER });
+  const rows = Object.entries(held).map(([short, version]) => kept(short, version));
+  await provider.writeProviderPlan(made, T0, rows);
+  await provider.applyProviderPlan({ id: made.id, author: "a@example.com", now: T1 });
+}
+
+/** A plan with the document of `made` over `baseVersion`, for a store that takes a second one of it. */
+async function rebased(provider: ServerStorageProvider, made: StoredProviderPlan, baseVersion: number) {
+  const again = { ...made, id: planId(), baseVersion };
+  await provider.writeProviderPlan(again, T0, []);
+  return again;
+}
+
 async function refusedAs(write: Promise<unknown>, reason: ProviderSetConflictReason): Promise<void> {
   await assert.rejects(write, (error: unknown) => error instanceof ProviderSetConflict && error.reason === reason);
 }
@@ -135,7 +206,7 @@ export const PROVIDER_SET_STORE_CONTRACT: ProviderSetContractCase[] = [
     run: (open) =>
       withStore(open, async ({ provider }) => {
         const written = plan({ baseVersion: 3, action: "revert" });
-        await provider.writeProviderPlan(written, T0);
+        await provider.writeProviderPlan(written, T0, []);
         assert.deepEqual(await provider.readProviderPlan(written.id), written);
       }),
   },
@@ -144,7 +215,7 @@ export const PROVIDER_SET_STORE_CONTRACT: ProviderSetContractCase[] = [
     run: (open) =>
       withStore(open, async ({ provider }) => {
         const written = plan();
-        await provider.writeProviderPlan(written, T0);
+        await provider.writeProviderPlan(written, T0, []);
         const applied = await provider.applyProviderPlan({ id: written.id, author: "applier@example.com", now: T1 });
         const expected = {
           version: 1,
@@ -168,10 +239,10 @@ export const PROVIDER_SET_STORE_CONTRACT: ProviderSetContractCase[] = [
     run: (open) =>
       withStore(open, async ({ provider }) => {
         const first = plan();
-        await provider.writeProviderPlan(first, T0);
+        await provider.writeProviderPlan(first, T0, []);
         await provider.applyProviderPlan({ id: first.id, author: "a@example.com", now: T0 });
         const second = plan({ baseVersion: 1, action: "remove", digest: "b".repeat(64) });
-        await provider.writeProviderPlan(second, T0);
+        await provider.writeProviderPlan(second, T0, []);
         await provider.applyProviderPlan({ id: second.id, author: "b@example.com", now: T1 });
         assert.deepEqual(
           (await provider.listProviderSetVersions()).map((row) => [row.version, row.action, row.author]),
@@ -191,8 +262,8 @@ export const PROVIDER_SET_STORE_CONTRACT: ProviderSetContractCase[] = [
       withStore(open, async ({ provider }) => {
         const first = plan();
         const second = plan({ digest: "b".repeat(64) });
-        await provider.writeProviderPlan(first, T0);
-        await provider.writeProviderPlan(second, T0);
+        await provider.writeProviderPlan(first, T0, []);
+        await provider.writeProviderPlan(second, T0, []);
         await provider.applyProviderPlan({ id: first.id, author: "a@example.com", now: T1 });
         await refusedAs(provider.applyProviderPlan({ id: second.id, author: "b@example.com", now: T1 }), "base-moved");
         assert.equal((await provider.listProviderSetVersions()).length, 1);
@@ -204,7 +275,7 @@ export const PROVIDER_SET_STORE_CONTRACT: ProviderSetContractCase[] = [
     run: (open) =>
       withStore(open, async ({ provider }) => {
         const ahead = plan({ baseVersion: 1 });
-        await provider.writeProviderPlan(ahead, T0);
+        await provider.writeProviderPlan(ahead, T0, []);
         await refusedAs(provider.applyProviderPlan({ id: ahead.id, author: "a@example.com", now: T1 }), "base-moved");
         assert.equal(await provider.readDesiredProviderSet(), null);
       }),
@@ -214,7 +285,7 @@ export const PROVIDER_SET_STORE_CONTRACT: ProviderSetContractCase[] = [
     run: (open) =>
       withStore(open, async ({ provider }) => {
         const written = plan();
-        await provider.writeProviderPlan(written, T0);
+        await provider.writeProviderPlan(written, T0, []);
         await refusedAs(
           provider.applyProviderPlan({ id: written.id, author: "a@example.com", now: T2 }),
           "plan-expired",
@@ -233,7 +304,7 @@ export const PROVIDER_SET_STORE_CONTRACT: ProviderSetContractCase[] = [
       withStore(open, async ({ provider }) => {
         await refusedAs(provider.applyProviderPlan({ id: planId(), author: "a@example.com", now: T0 }), "plan-missing");
         const written = plan();
-        await provider.writeProviderPlan(written, T0);
+        await provider.writeProviderPlan(written, T0, []);
         await provider.applyProviderPlan({ id: written.id, author: "a@example.com", now: T0 });
         await refusedAs(
           provider.applyProviderPlan({ id: written.id, author: "a@example.com", now: T0 }),
@@ -250,7 +321,7 @@ export const PROVIDER_SET_STORE_CONTRACT: ProviderSetContractCase[] = [
         const plans = providers.map(() => plan());
         for (const written of plans) {
           // oxlint-disable-next-line no-await-in-loop -- the plans exist before the applies race.
-          await store.provider.writeProviderPlan(written, T0);
+          await store.provider.writeProviderPlan(written, T0, []);
         }
         const results = await Promise.allSettled(
           providers.map((provider, index) =>
@@ -329,7 +400,7 @@ export const PROVIDER_SET_STORE_CONTRACT: ProviderSetContractCase[] = [
       withStore(open, async (store) => {
         const peer = await store.peer();
         const written = plan();
-        await store.provider.writeProviderPlan(written, T0);
+        await store.provider.writeProviderPlan(written, T0, []);
         const results = await Promise.allSettled([
           store.provider.applyProviderPlan({ id: written.id, author: "ada@example.com", now: T1 }),
           peer.saveProviderSet(save()),
@@ -346,7 +417,7 @@ export const PROVIDER_SET_STORE_CONTRACT: ProviderSetContractCase[] = [
     run: (open) =>
       withStore(open, async ({ provider }) => {
         const written = plan();
-        await provider.writeProviderPlan(written, T0);
+        await provider.writeProviderPlan(written, T0, []);
         const saved = await provider.saveProviderSet(save());
         await refusedAs(provider.applyProviderPlan({ id: written.id, author: "a@example.com", now: T1 }), "base-moved");
         assert.deepEqual(await provider.readDesiredProviderSet(), saved);
@@ -377,10 +448,10 @@ export const PROVIDER_SET_STORE_CONTRACT: ProviderSetContractCase[] = [
       withStore(open, async ({ provider }) => {
         const old = plan({ expiresAt: T0 });
         const atCutoff = plan({ expiresAt: T1 });
-        await provider.writeProviderPlan(old, T0);
-        await provider.writeProviderPlan(atCutoff, T0);
+        await provider.writeProviderPlan(old, T0, []);
+        await provider.writeProviderPlan(atCutoff, T0, []);
         const fresh = plan({ expiresAt: T3 });
-        await provider.writeProviderPlan(fresh, T1);
+        await provider.writeProviderPlan(fresh, T1, []);
         assert.equal(await provider.readProviderPlan(old.id), null);
         assert.deepEqual(await provider.readProviderPlan(atCutoff.id), atCutoff);
         assert.deepEqual(await provider.readProviderPlan(fresh.id), fresh);
@@ -392,9 +463,9 @@ export const PROVIDER_SET_STORE_CONTRACT: ProviderSetContractCase[] = [
       withStore(open, async ({ provider }) => {
         const old = plan({ expiresAt: T0 });
         const first = plan({ expiresAt: LATER });
-        await provider.writeProviderPlan(old, T0);
-        await provider.writeProviderPlan(first, T0);
-        await assert.rejects(provider.writeProviderPlan({ ...first, author: "other@example.com" }, T3));
+        await provider.writeProviderPlan(old, T0, []);
+        await provider.writeProviderPlan(first, T0, []);
+        await assert.rejects(provider.writeProviderPlan({ ...first, author: "other@example.com" }, T3, []));
         assert.deepEqual(await provider.readProviderPlan(first.id), first);
         assert.deepEqual(await provider.readProviderPlan(old.id), old);
       }),
@@ -569,6 +640,224 @@ export const PROVIDER_SET_STORE_CONTRACT: ProviderSetContractCase[] = [
           seen_at: T0,
         });
         await assert.rejects(store.provider.listReplicas(), /provider_replicas row studio-8: running_version is 0/);
+      }),
+  },
+  {
+    name: "kept packages read back as written, those asked for and the catalog, and no other",
+    run: (open) =>
+      withStore(open, async (store) => {
+        const { provider } = store;
+        const rows = [keptCatalog("1.3.0"), kept("acme", "1.0.0"), kept("redis", "0.1.3"), kept("redis", "0.1.4")];
+        assert.deepEqual(await provider.readKeptPackages([kept("redis", "0.1.4")]), []);
+        await provider.keepPackages(rows);
+        const read = async (...wanted: KeptPackage[]) =>
+          (await provider.readKeptPackages(wanted)).sort((a, b) => (a.name < b.name ? -1 : 1));
+        assert.deepEqual(await read(rows[3]), [rows[0], rows[3]]);
+        assert.deepEqual(await read(rows[1], rows[2], kept("kafka", "1.0.0")), [rows[1], rows[0], rows[2]]);
+        // A name and a version that were kept, but not of one package.
+        assert.deepEqual(await read(kept("redis", "1.0.0")), [rows[0]]);
+        assert.deepEqual(await read(), [rows[0]]);
+        assert.deepEqual(await keptIds(store), ["acme 1.0.0", "catalog 1.3.0", "redis 0.1.3", "redis 0.1.4"]);
+      }),
+  },
+  {
+    name: "a kept row that equals the one written stays with its time, and one that differs anywhere is replaced whole",
+    run: (open) =>
+      withStore(open, async ({ provider }) => {
+        for (const first of [kept("redis", "0.1.4"), keptCatalog("1.3.0")]) {
+          const row = async () => (await provider.readKeptPackages([first])).find(({ name }) => name === first.name);
+          // oxlint-disable-next-line no-await-in-loop -- one row at a time.
+          await provider.keepPackages([first]);
+          // oxlint-disable-next-line no-await-in-loop
+          await provider.keepPackages([{ ...first, keptAt: T1 }]);
+          // oxlint-disable-next-line no-await-in-loop
+          assert.deepEqual(await row(), first);
+          const changes: Partial<KeptPackage>[] = [
+            { archive: Buffer.from("changed").toString("base64") },
+            { integrity: sha512("B") },
+            { engines: '[{"id":"other","name":"Other","products":[]}]' },
+            { proof: '{"attestations":[1]}' },
+            { proof: null },
+          ];
+          for (const [index, change] of changes.entries()) {
+            const changed = { ...first, ...change, keptAt: `2026-12-15T01:0${index}:00.000Z` };
+            // The last change is none for a package, whose proof is null already.
+            const before = { ...first };
+            // oxlint-disable-next-line no-await-in-loop
+            await provider.keepPackages([before]);
+            // oxlint-disable-next-line no-await-in-loop
+            await provider.keepPackages([changed]);
+            // oxlint-disable-next-line no-await-in-loop
+            const found = await row();
+            if (change.proof === null && first.proof === null) assert.equal(found?.archive, first.archive);
+            else assert.deepEqual(found, changed);
+          }
+        }
+      }),
+  },
+  {
+    name: "one catalog is kept, the newest, and an older one never takes its place but for one that did not prove",
+    run: (open) =>
+      withStore(open, async (store) => {
+        const { provider } = store;
+        const catalogs = async () => (await keptIds(store)).filter((id) => id.startsWith("catalog"));
+        await provider.keepPackages([keptCatalog("1.9.0")]);
+        await provider.keepPackages([keptCatalog("1.10.0")]);
+        assert.deepEqual(await catalogs(), ["catalog 1.10.0"]);
+        await provider.keepPackages([keptCatalog("1.9.0"), kept("redis", "0.1.4")]);
+        assert.deepEqual(await keptIds(store), ["catalog 1.10.0", "redis 0.1.4"]);
+        await provider.keepPackages([keptCatalog("1.9.0")], "1.11.0");
+        assert.deepEqual(await catalogs(), ["catalog 1.10.0"]);
+        await provider.keepPackages([keptCatalog("1.9.0")], "1.10.0");
+        assert.deepEqual(await catalogs(), ["catalog 1.9.0"]);
+        // The same of the catalog a plan's trial used.
+        await provider.writeProviderPlan(plan({}), T0, [keptCatalog("1.8.0")]);
+        assert.deepEqual(await catalogs(), ["catalog 1.9.0"]);
+        await provider.writeProviderPlan(plan({}), T0, [keptCatalog("1.8.0")], "1.9.0");
+        assert.deepEqual(await catalogs(), ["catalog 1.8.0"]);
+      }),
+  },
+  {
+    name: "a plan is written with its packages or not at all",
+    run: (open) =>
+      withStore(open, async (store) => {
+        const { provider } = store;
+        const made = plan({ document: setOf({ redis: "0.1.4" }) });
+        await provider.writeProviderPlan(made, T0, [keptCatalog("1.3.0"), kept("redis", "0.1.4")]);
+        assert.deepEqual(await keptIds(store), ["catalog 1.3.0", "redis 0.1.4"]);
+        // An id the store holds fails the write, and the packages beside it are not kept.
+        await assert.rejects(provider.writeProviderPlan(made, T0, [kept("acme", "1.0.0")]));
+        // A package that cannot be written fails it as well, and the plan is not there.
+        const broken = plan({ document: setOf({ acme: "1.0.0" }) });
+        const row = { ...kept("acme", "1.0.0"), archive: null as unknown as string };
+        await assert.rejects(provider.writeProviderPlan(broken, T0, [kept("kafka", "1.0.0"), row]));
+        assert.equal(await provider.readProviderPlan(broken.id), null);
+        assert.deepEqual(await keptIds(store), ["catalog 1.3.0", "redis 0.1.4"]);
+      }),
+  },
+  {
+    name: "what is kept after an install, an upgrade, a revert, a removal and a change of the engines in use",
+    run: (open) =>
+      withStore(open, async (store) => {
+        const { provider } = store;
+        await provider.keepPackages([keptCatalog("1.3.0")]);
+        await install(provider, 0, { redis: "0.1.3" });
+        assert.deepEqual(await keptIds(store), ["catalog 1.3.0", "redis 0.1.3"]);
+        await install(provider, 1, { redis: "0.1.4" });
+        assert.deepEqual(await keptIds(store), ["catalog 1.3.0", "redis 0.1.3", "redis 0.1.4"]);
+        await install(provider, 2, { acme: "1.0.0", redis: "0.1.4" });
+        assert.deepEqual(await keptIds(store), ["acme 1.0.0", "catalog 1.3.0", "redis 0.1.4"]);
+        // Back to the set before: what is left behind stays as the step back.
+        await install(provider, 3, { redis: "0.1.4" });
+        assert.deepEqual(await keptIds(store), ["acme 1.0.0", "catalog 1.3.0", "redis 0.1.4"]);
+        await provider.saveProviderSet(save({ baseVersion: 4, document: setOf({ redis: "0.1.4" }, false) }));
+        await provider.saveProviderSet(save({ baseVersion: 5, document: setOf({ redis: "0.1.4" }, true) }));
+        assert.deepEqual(await keptIds(store), ["acme 1.0.0", "catalog 1.3.0", "redis 0.1.4"]);
+        await install(provider, 6, {});
+        assert.deepEqual(await keptIds(store), ["catalog 1.3.0", "redis 0.1.4"]);
+        // The removed package is gone after the next change, and the catalog stays.
+        await install(provider, 7, { kafka: "1.0.0" });
+        assert.deepEqual(await keptIds(store), ["catalog 1.3.0", "kafka 1.0.0"]);
+      }),
+  },
+  {
+    name: "a plan's packages stay until it runs out, and go with the next plan or apply after that",
+    run: (open) =>
+      withStore(open, async (store) => {
+        const { provider } = store;
+        await provider.writeProviderPlan(plan({ document: setOf({ acme: "1.0.0" }) }), T0, [kept("acme", "1.0.0")]);
+        const second = plan({ document: setOf({ redis: "0.1.4" }), createdAt: T1, expiresAt: LATER });
+        await provider.writeProviderPlan(second, T0, [kept("redis", "0.1.4")]);
+        assert.deepEqual(await keptIds(store), ["acme 1.0.0", "redis 0.1.4"]);
+        // The first expires at T2, and from that instant on it can no longer be applied.
+        await provider.applyProviderPlan({ id: second.id, author: "a@example.com", now: T2 });
+        assert.deepEqual(await keptIds(store), ["redis 0.1.4"]);
+        const third = plan({ document: setOf({ kafka: "1.0.0" }), createdAt: T0, expiresAt: T1 });
+        await provider.writeProviderPlan(third, T0, [kept("kafka", "1.0.0")]);
+        assert.deepEqual(await keptIds(store), ["kafka 1.0.0", "redis 0.1.4"]);
+        await provider.writeProviderPlan(plan({ document: setOf({}), createdAt: T3, expiresAt: LATER }), T0, []);
+        assert.deepEqual(await keptIds(store), ["redis 0.1.4"]);
+      }),
+  },
+  {
+    name: "a history longer than one reading still finds the set before the last change of packages",
+    run: (open) =>
+      withStore(open, async (store) => {
+        const { provider } = store;
+        await install(provider, 0, { acme: "1.0.0" });
+        await install(provider, 1, { redis: "0.1.4" });
+        for (let version = 2; version < 40; version += 1) {
+          // oxlint-disable-next-line no-await-in-loop -- each save is over the one before it.
+          await provider.saveProviderSet(
+            save({ baseVersion: version, document: setOf({ redis: "0.1.4" }, version % 2 === 0) }),
+          );
+        }
+        const made = plan({ document: setOf({ kafka: "1.0.0" }) });
+        await provider.writeProviderPlan(made, T0, [kept("kafka", "1.0.0")]);
+        assert.deepEqual(await keptIds(store), ["acme 1.0.0", "kafka 1.0.0", "redis 0.1.4"]);
+      }),
+  },
+  {
+    name: "a version or a plan that cannot be read deletes no kept package",
+    run: (open) =>
+      withStore(open, async (store) => {
+        const { provider } = store;
+        await install(provider, 0, { redis: "0.1.3" });
+        await provider.keepPackages([kept("acme", "1.0.0")]);
+        const unreadable = plan({ document: DOCUMENT, expiresAt: LATER });
+        await provider.writeProviderPlan(unreadable, T0, []);
+        await install(provider, 1, { redis: "0.1.4" });
+        assert.deepEqual(await keptIds(store), ["acme 1.0.0", "redis 0.1.3", "redis 0.1.4"]);
+        await provider.applyProviderPlan({
+          id: (await rebased(provider, unreadable, 2)).id,
+          author: "a@example.com",
+          now: T1,
+        });
+        // The newest version is the unreadable one now.
+        await provider.writeProviderPlan(plan({ document: setOf({}), expiresAt: LATER }), LATER, []);
+        assert.deepEqual(await keptIds(store), ["acme 1.0.0", "redis 0.1.3", "redis 0.1.4"]);
+      }),
+  },
+  {
+    name: "two plans at once, and a plan beside an apply, each end and both packages are kept",
+    run: (open) =>
+      withStore(open, async (store) => {
+        const peer = await store.peer();
+        const within = <T>(work: Promise<T>): Promise<T> =>
+          Promise.race([
+            work,
+            new Promise<never>((_resolve, reject) => {
+              setTimeout(() => reject(new Error("it did not end within 5 s")), 5000).unref();
+            }),
+          ]);
+        for (let round = 0; round < 20; round += 1) {
+          const first = plan({ baseVersion: round, document: setOf({ redis: `0.1.${round}` }), expiresAt: LATER });
+          const second = plan({ document: setOf({ acme: `1.0.${round}` }), expiresAt: LATER });
+          // oxlint-disable-next-line no-await-in-loop -- one round at a time.
+          await within(
+            Promise.all([
+              store.provider.writeProviderPlan(first, T0, [kept("redis", `0.1.${round}`)]),
+              peer.writeProviderPlan(second, T0, [kept("acme", `1.0.${round}`)]),
+            ]),
+          );
+          // oxlint-disable-next-line no-await-in-loop
+          const held = await keptIds(store);
+          assert.ok(held.includes(`redis 0.1.${round}`) && held.includes(`acme 1.0.${round}`));
+          const third = plan({ document: setOf({ kafka: `1.0.${round}` }), expiresAt: LATER });
+          // oxlint-disable-next-line no-await-in-loop
+          await within(
+            Promise.all([
+              store.provider.applyProviderPlan({ id: first.id, author: "a@example.com", now: T1 }),
+              peer.writeProviderPlan(third, T0, [kept("kafka", `1.0.${round}`)]),
+            ]),
+          );
+          // oxlint-disable-next-line no-await-in-loop
+          const after = await keptIds(store);
+          for (const id of [`redis 0.1.${round}`, `acme 1.0.${round}`, `kafka 1.0.${round}`])
+            assert.ok(after.includes(id));
+          // oxlint-disable-next-line no-await-in-loop
+          assert.equal((await store.provider.readDesiredProviderSet())?.version, round + 1);
+        }
       }),
   },
 ];

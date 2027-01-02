@@ -164,8 +164,8 @@ export async function register(): Promise<void> {
   // engines. The set rules read the module languages' MCP statement tools, which only the agent holds, so this
   // composition root hands them (the set rule `mcp-tool`).
   // Store mode's boot install (src/lib/provider-install/boot-install.ts), right before admission, which reads the set
-  // it adopts as the operator providers directory: the stored set installed afresh by the installer as a child into
-  // this replica's own directory, never one an earlier boot left. A failed install is the explicit install-failed
+  // it adopts as the operator providers directory: the stored set made anew from the packages the server store keeps, by
+  // the installer as a child, in a directory of this process alone, never one an earlier boot left. A failed install is the explicit install-failed
   // state, logged at error, and the replica serves the bundled packages alone; it never stops the boot.
   // First the newest version of the provider set (src/lib/provider-install/newest-set.ts), read once for the installer
   // and for the choice of the engines in use, null where neither needs it. It waits for the store 35 seconds in all.

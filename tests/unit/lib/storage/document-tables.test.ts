@@ -83,9 +83,9 @@ describe("the store's tables as documents", () => {
     expect(run((tx) => USER_STORAGE.get(tx, "ada@example.com", "connections"))).toBeUndefined();
   });
 
-  test("the twelve tables have twelve names", () => {
-    expect(STORE_TABLES).toHaveLength(12);
-    expect(new Set(STORE_TABLES.map((table) => table.name)).size).toBe(12);
+  test("the thirteen tables have thirteen names", () => {
+    expect(STORE_TABLES).toHaveLength(13);
+    expect(new Set(STORE_TABLES.map((table) => table.name)).size).toBe(13);
   });
 
   test("insert refuses a key the table has, naming its columns, and put replaces the row", () => {

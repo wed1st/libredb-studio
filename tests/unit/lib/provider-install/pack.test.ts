@@ -13,6 +13,7 @@ import {
   packText,
   type ProviderPack,
   readPack,
+  usablePack,
 } from "@/lib/provider-install/pack";
 import { TARBALL_BYTE_CAP } from "@/lib/provider-install/tarball";
 
@@ -69,6 +70,28 @@ describe("a pack the reader admits", () => {
     const unproven = document();
     unproven.catalog.proof = null;
     expect(admitted(unproven).catalog.proof).toBeNull();
+  });
+});
+
+describe("a pack made of kept packages", () => {
+  test("is the pack where the reader takes it, and none for a catalog or a size it refuses", () => {
+    const { catalog, packages } = admitted(document());
+    expect(usablePack(catalog, packages)).toEqual({ catalog, packages });
+    expect(usablePack({ ...catalog, integrity: "sha512-x" }, packages)).toBeNull();
+    expect(usablePack({ ...catalog, archive: "A" }, packages)).toBeNull();
+    const large = { ...packages[0]!, archive: zeros(Math.ceil(PACK_ARCHIVES_CAP / 2 / 3) * 3) };
+    expect(usablePack(catalog, [large])).not.toBeNull();
+    expect(usablePack(catalog, [large, large])).toBeNull();
+  });
+
+  test("is none where its file would be over the bytes a pack file has, whatever fills it", () => {
+    const { catalog, packages } = admitted(document());
+    const room = PACK_FILE_CAP - Buffer.byteLength(packText({ catalog: { ...catalog, proof: "" }, packages }));
+    const withProof = (proof: string) => usablePack({ ...catalog, proof }, packages);
+    expect(withProof("x".repeat(room))).not.toBeNull();
+    expect(withProof("x".repeat(room + 1))).toBeNull();
+    // Two bytes for each character: the file is over the cap, its text has half as many characters.
+    expect(withProof("\u00e9".repeat(Math.floor(room / 2) + 1))).toBeNull();
   });
 });
 

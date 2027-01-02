@@ -128,6 +128,7 @@ export function planAnswer(overrides: Partial<PlanAnswer> = {}): PlanAnswer {
       memory: { packagesAdded: 1, bootHeapMb: 0.8, installerPeakMib: 152, containerLimit: { kind: "unknown" } },
     },
     removal: null,
+    catalogKept: false,
     ...overrides,
   };
 }

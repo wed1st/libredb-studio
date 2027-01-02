@@ -1,12 +1,10 @@
 /**
  * Store mode's boot end to end, short of the registry: a real SQLite server store holding one applied set version, the
- * boot install running a real installer child (the stand-in tests/fixtures/provider-install-boot/copy-installer.mjs,
- * which copies the checkout's bundled @libredb/provider-prometheus, since the real installer reads
- * registry.npmjs.org), then real boot admission over an empty bundled directory and the adopted set, then the replica's
- * report. A second boot of the same replica removes the set the first installed and installs it again with a new child,
- * never adopting it. The real installer is exercised against the registry by the kind run on main only.
- *
- * Needs `bun run bundled:install`, as tests/integration/providers-admit-bundled.test.ts does.
+ * boot install running the real provider installer as a child over an offline registry
+ * (tests/fixtures/provider-install-boot/registry-installer.ts, the recorded Redis package), then real boot admission
+ * over an empty bundled directory and the adopted set, then the replica's report. The first boot downloads the set and
+ * keeps it in the store; each later one makes it anew from there, adopting nothing an earlier one left, and asks the
+ * registry only for what the store no longer keeps whole.
  */
 import { afterAll, describe, expect, spyOn, test } from "bun:test";
 import { randomUUID } from "node:crypto";
@@ -25,12 +23,15 @@ import { startProviderReplicaReports } from "@/lib/provider-install/replica-repo
 import { providerSetDigest } from "@/lib/provider-install/set";
 import { resetShutdownHooks, runShutdownHooks } from "@/lib/shutdown";
 import { closeStorageProvider, getStorageProvider } from "@/lib/storage/factory";
+import { platformTimeoutMs } from "../helpers/platform-timeout";
 import { removeScratch, scratchDirectory, writeLock } from "../helpers/provider-artifacts";
+import { catalogVersion, FIXTURES, integrityOf } from "../helpers/provider-install-registry";
 import { reportedReplicas } from "../helpers/replica-rows";
 
 const ROOT = path.resolve(import.meta.dir, "..", "..");
-const STUB = path.join(ROOT, "tests", "fixtures", "provider-install-boot", "copy-installer.mjs");
-const PACKAGE = path.join(ROOT, "distribution", "bundled", "node_modules", "@libredb", "provider-prometheus");
+const INSTALLER = path.join(ROOT, "tests", "fixtures", "provider-install-boot", "registry-installer.ts");
+const REDIS = "@libredb/provider-redis";
+const CATALOG = "@libredb/provider-catalog";
 const KEYS = [
   "STORAGE_PROVIDER",
   "STORAGE_SQLITE_PATH",
@@ -54,75 +55,123 @@ afterAll(async () => {
   removeScratch(scratch);
 });
 
-describe("store mode's boot over a real SQLite store and a real installer child", () => {
-  test("installs the applied set, admits its engine, reports the replica serving it, and a second boot installs it again", async () => {
-    const bundled = path.join(scratch, "bundled");
-    const install = path.join(scratch, "install");
-    fs.mkdirSync(bundled);
-    fs.mkdirSync(install);
-    writeLock(bundled, []);
-    process.env.STORAGE_PROVIDER = "sqlite";
-    process.env.STORAGE_SQLITE_PATH = path.join(scratch, "store.db");
-    process.env.JWT_SECRET = randomUUID() + randomUUID();
-    process.env.LIBREDB_BUNDLED_PROVIDERS_DIR = bundled;
-    delete process.env.LIBREDB_PROVIDERS_DIR;
-    const { version } = JSON.parse(fs.readFileSync(path.join(PACKAGE, "package.json"), "utf8")) as { version: string };
-    const document = JSON.stringify({
-      schema: "libredb.provider-set/1",
-      catalog: { version: "1.1.0", integrity: `sha512-${"A".repeat(86)}==` },
-      packages: [{ name: "@libredb/provider-prometheus", version, integrity: `sha512-${"Q".repeat(85)}A==` }],
-    });
-    const digest = providerSetDigest(JSON.parse(document));
-    const store = (await getStorageProvider())!;
-    const now = new Date().toISOString();
-    await store.writeProviderPlan(
-      {
-        id: "0".repeat(32),
-        baseVersion: 0,
-        document,
-        digest,
-        action: "install",
-        subject: `@libredb/provider-prometheus ${version}`,
-        report: "{}",
-        author: "admin",
-        createdAt: now,
-        expiresAt: new Date(Date.now() + 60_000).toISOString(),
-      },
-      now,
-    );
-    await store.applyProviderPlan({ id: "0".repeat(32), author: "admin", now });
-    const config = { directory: install, grantsFile: null, installer: STUB, bundledDirectory: bundled };
-    const logs = [spyOn(logger, "info"), spyOn(logger, "warn"), spyOn(logger, "error")].map((spy) =>
-      spy.mockImplementation(() => {}),
-    );
-    try {
-      forgetProvidersDirectory();
-      await installStoredProviderSetAtBoot(config, await readNewestSet());
-      const directory = path.join(install, os.hostname(), `set-${digest}`);
-      expect(providerInstallOutcome()).toMatchObject({ served: { version: 1, digest, directory }, failure: null });
-      expect(providersDirectory()).toBe(directory);
-      expect(await admitProvidersAtBoot(MODULE_MCP_TOOLS)).toBe(true);
-      const served = serverEngine("prometheus");
-      expect(served.kind === "served" ? served.engine.source.name : served.kind).toBe("@libredb/provider-prometheus");
-      startProviderReplicaReports();
-      expect(
-        (await reportedReplicas(store)).map((row) => [row.replica, row.state, row.runningVersion, row.runningDigest]),
-      ).toEqual([[os.hostname(), "serving", 1, digest]]);
-      await runShutdownHooks();
-
-      // A second boot of the same replica, as after a container restart on a persistent volume: a new child installs
-      // the set again over the removed directory, and only that output is adopted.
-      fs.writeFileSync(path.join(directory, "rewritten.js"), "module.exports = 1;\n");
-      forgetProvidersDirectory();
-      forgetServerCatalog();
-      forgetProviderInstallOutcome();
-      await installStoredProviderSetAtBoot(config, await readNewestSet());
-      expect(providersDirectory()).toBe(directory);
-      expect(fs.existsSync(path.join(directory, "rewritten.js"))).toBe(false);
-      expect(fs.readFileSync(path.join(install, "runs.log"), "utf8")).toBe(`${directory}\n${directory}\n`);
-      expect(fs.readdirSync(path.join(install, os.hostname()))).toEqual([`set-${digest}`]);
-    } finally {
-      for (const spy of logs) spy.mockRestore();
-    }
+describe("store mode's boot over a real SQLite store and the real installer", () => {
+  const bundled = path.join(scratch, "bundled");
+  const install = path.join(scratch, "install");
+  const replica = path.join(install, os.hostname());
+  const reads = path.join(scratch, "reads.log");
+  const closed = path.join(scratch, "registry-closed");
+  const config = { directory: install, grantsFile: null, installer: INSTALLER, bundledDirectory: bundled };
+  const integrity = integrityOf(fs.readFileSync(path.join(FIXTURES, "provider-redis-0.1.4.tgz")));
+  const catalog = catalogVersion("1.3.0");
+  const document = JSON.stringify({
+    schema: "libredb.provider-set/1",
+    catalog: { version: catalog.version, integrity: catalog.integrity },
+    packages: [{ name: REDIS, version: "0.1.4", integrity }],
   });
+  const digest = providerSetDigest(JSON.parse(document));
+
+  /** One start's install, and the URLs it read. Only the first is admitted: a process admits an engine id once. */
+  async function boot(): Promise<string[]> {
+    forgetProvidersDirectory();
+    forgetServerCatalog();
+    forgetProviderInstallOutcome();
+    fs.rmSync(reads, { force: true });
+    await installStoredProviderSetAtBoot(config, await readNewestSet());
+    return fs.existsSync(reads) ? fs.readFileSync(reads, "utf8").trim().split("\n") : [];
+  }
+
+  test(
+    "the first boot downloads the set and keeps it, and every later one needs the registry for what is not kept whole alone",
+    async () => {
+      fs.mkdirSync(bundled);
+      fs.mkdirSync(install);
+      writeLock(bundled, []);
+      process.env.STORAGE_PROVIDER = "sqlite";
+      process.env.STORAGE_SQLITE_PATH = path.join(scratch, "store.db");
+      process.env.JWT_SECRET = randomUUID() + randomUUID();
+      process.env.LIBREDB_BUNDLED_PROVIDERS_DIR = bundled;
+      delete process.env.LIBREDB_PROVIDERS_DIR;
+      const store = (await getStorageProvider())!;
+      const now = new Date().toISOString();
+      await store.writeProviderPlan(
+        {
+          id: "0".repeat(32),
+          baseVersion: 0,
+          document,
+          digest,
+          action: "install",
+          subject: `${REDIS}@0.1.4`,
+          report: "{}",
+          author: "admin",
+          createdAt: now,
+          expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        },
+        now,
+        [],
+      );
+      await store.applyProviderPlan({ id: "0".repeat(32), author: "admin", now });
+      const logs = [spyOn(logger, "info"), spyOn(logger, "warn"), spyOn(logger, "error")].map((spy) =>
+        spy.mockImplementation(() => {}),
+      );
+      const [, warn] = logs;
+      const wanted = [{ name: REDIS, version: "0.1.4" }];
+      try {
+        expect((await boot()).some((url) => url.endsWith("provider-redis-0.1.4.tgz"))).toBe(true);
+        const first = providersDirectory() as string;
+        expect(path.dirname(path.dirname(first))).toBe(replica);
+        expect(path.basename(first)).toBe(`set-${digest}`);
+        expect(providerInstallOutcome()).toMatchObject({
+          served: { version: 1, digest, directory: first },
+          failure: null,
+        });
+        expect(await admitProvidersAtBoot(MODULE_MCP_TOOLS)).toBe(true);
+        const served = serverEngine("redis");
+        expect(served.kind === "served" ? served.engine.source.name : served.kind).toBe(REDIS);
+        warn!.mockClear();
+        startProviderReplicaReports();
+        expect(
+          (await reportedReplicas(store)).map((row) => [row.replica, row.state, row.runningVersion, row.runningDigest]),
+        ).toEqual([[os.hostname(), "serving", 1, digest]]);
+        await runShutdownHooks();
+        const kept = await store.readKeptPackages(wanted);
+        expect(kept.map(({ name, version }) => `${name}@${version}`).sort()).toEqual([
+          `${CATALOG}@1.3.0`,
+          `${REDIS}@0.1.4`,
+        ]);
+        const redis = kept.find(({ name }) => name === REDIS)!;
+        expect(redis.integrity).toBe(integrity);
+        expect(JSON.parse(redis.engines)).toEqual([
+          { id: "redis", name: "Redis", products: expect.arrayContaining(["Redis"]) },
+        ]);
+
+        // As after a container restart on a persistent volume, and with the registry out of reach.
+        fs.writeFileSync(path.join(first, "rewritten.js"), "module.exports = 1;\n");
+        fs.writeFileSync(closed, "");
+        expect(await boot()).toEqual([]);
+        expect(providerInstallOutcome()).toMatchObject({ served: { version: 1, digest }, failure: null });
+        expect(fs.readdirSync(providersDirectory() as string).sort()).toEqual(["@libredb", "providers.lock.json"]);
+        expect(fs.existsSync(path.join(providersDirectory() as string, "rewritten.js"))).toBe(false);
+        expect(fs.readdirSync(replica)).toEqual([path.basename(path.dirname(providersDirectory() as string))]);
+        expect(await store.readKeptPackages(wanted)).toEqual(kept);
+        expect(warn!.mock.calls).toEqual([]);
+
+        // One byte of the kept archive changed: it does not run, with the registry out of reach nothing does.
+        const bytes = Buffer.from(redis.archive, "base64");
+        bytes[100] = bytes[100]! ^ 1;
+        await store.keepPackages([{ ...redis, archive: bytes.toString("base64") }]);
+        await boot();
+        expect(providerInstallOutcome()).toMatchObject({ served: null, failure: { failedDigest: digest } });
+
+        // With the registry back the package is downloaded again and kept again.
+        fs.rmSync(closed);
+        expect((await boot()).some((url) => url.endsWith("provider-redis-0.1.4.tgz"))).toBe(true);
+        expect(providerInstallOutcome()).toMatchObject({ served: { version: 1, digest }, failure: null });
+        expect((await store.readKeptPackages(wanted)).find(({ name }) => name === REDIS)?.archive).toBe(redis.archive);
+      } finally {
+        for (const spy of logs) spy.mockRestore();
+      }
+    },
+    platformTimeoutMs(60_000),
+  );
 });

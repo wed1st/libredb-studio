@@ -305,17 +305,18 @@ A derived image or a volume installed once needs no registry at start ([PROVIDER
 ### 17. Provider install screen
 
 `providers.screen` lets a Studio admin install provider packages from the admin screen ([PROVIDER_HOST.md](PROVIDER_HOST.md#installing-from-the-admin-screen)).
-The server keeps the provider set in its store, and every pod start installs the desired set afresh from the npm registry, running the installer as a child inside Studio's own container.
+The server keeps the provider set in its store, and every pod start installs the desired set from the packages kept there, running the installer as a child inside Studio's own container.
+The npm registry is asked only for a package the store does not keep whole, and for each of them where it keeps no catalog the installer can be handed, as at the first start after an upgrade from a release that kept none.
 It is off by default, and a default render has no variable, volume, ConfigMap or annotation of it.
 
 **Objects.** Enabled, the chart renders in Studio's container:
 
 - `LIBREDB_PROVIDER_INSTALL=store` and `LIBREDB_PROVIDER_INSTALL_DIR=/providers`;
 - `LIBREDB_DATA_PERSISTENCE`, `persistent` when `/app/data` is a claim (`persistence.enabled`, or SQLite or LibreDB storage) and `ephemeral` otherwise, which the screen's restart cost reads;
-- the emptyDir `providers` (`providers.screen.directory.sizeLimit`, `64Mi`), mounted read-write at `/providers`, where each pod installs into `/providers/<pod name>/`;
+- the emptyDir `providers` (`providers.screen.directory.sizeLimit`, `64Mi`), mounted read-write at `/providers`, where each pod installs into a directory of its own under `/providers/<pod name>/`;
 - with `providers.screen.grants`, the ConfigMap `<fullname>-provider-grants` holding `grants.json`, mounted read-only at `/etc/libredb-provider-grants`, `LIBREDB_PROVIDER_GRANTS_FILE` naming it, and the pod annotation `checksum/provider-grants`.
 
-No volume claim is offered: every boot installs afresh and trusts no directory an earlier boot left, so a volume would save no registry read.
+No volume claim is offered: every boot makes the set anew from the store and trusts no directory an earlier boot left, so a volume would save nothing.
 The screen never writes grants; the values are their only source.
 
 **Render guards.** `providersScreenGuards` in `_helpers.tpl` fails the render, naming the value, for an effective storage provider other than `sqlite`, `libredb` or `postgres`, since the set is kept in the server store; `providers.install.enabled` or `governance.enabled` beside it; an image tag at or below 2.0.0, by the tag rule of section 16; `resources.limits.memory` below `1088Mi` in a form the chart parses (an integer with `Ki`, `Mi`, `Gi`, `Ti`, `K`, `M`, `G`, `T` or none; another form and no limit are accepted); no `startupProbe`, or `failureThreshold` times `periodSeconds` below 180 s; and with the screen on, an `extraEnv` entry `LIBREDB_PROVIDERS_DIR` or `LIBREDB_DATA_PERSISTENCE`.
@@ -323,14 +324,18 @@ In every render it also fails for an `extraEnv` entry `LIBREDB_PROVIDER_INSTALL`
 The chart raises neither the memory limit nor the startup probe: the operator sizes the pod.
 More than one replica needs no rule of its own: each pod has its own emptyDir, and the chart's rules for the JWT secret and the single replica of SQLite and LibreDB storage already apply.
 
-**Measured floors.** The memory floor is 1.5 times the highest measured peak, rounded up to a multiple of 64 Mi; the size limit is 1.5 times the highest measured size on disk, rounded up; the startup floor is 1.5 times the longest measured boot, but never under 180 s, the installer's 120 s deadline plus the 60 s the default probe gives a boot ([PROVIDER_HOST.md](PROVIDER_HOST.md#installing-from-the-admin-screen)).
+**Measured floors.** The memory floor is 1.5 times the highest measured peak, rounded up to a multiple of 64 Mi; the startup floor is 1.5 times the longest measured boot, but never under 180 s, the 35 s a start waits for the store, up to 20 s for the kept packages and the 100 s the installer has for the registry, with 25 s for its own work and the rest of the boot ([PROVIDER_HOST.md](PROVIDER_HOST.md#installing-from-the-admin-screen)).
+The size limit holds the 34 largest packages and the trial that installs the last of them.
+The directory is at its fullest during a trial, when the served set, the tried one and the packages handed to the installer and kept by it lie there together.
+Kubernetes evicts a pod whose directory outgrows the limit, so a larger set needs a higher `providers.screen.directory.sizeLimit`.
 
 | Set | Boot to ready (s) | `memory.peak` after boot (MiB) | Each trial (s) | `memory.peak` after two trials (MiB) | Installed set | Install directory at its fullest |
 | --- | --- | --- | --- | --- | --- | --- |
-| 10 packages | 4.75, 4.38, 4.50 | 339, 352, 350 | 3.7 to 4.2 | 457, 471, 474 | 3.9 MiB | 7.8 MiB |
-| 38 packages | 22.56, 17.52, 14.17 | 480, 476, 502 | 11.8 to 13.5 | 661, 650, 706 | 21.3 MiB | 42.5 MiB |
+| 10 packages | 4.75, 4.38, 4.50 | 339, 352, 350 | 3.7 to 4.2 | 457, 471, 474 | 3.2 MiB | 9.6 MiB |
+| 38 packages | 22.56, 17.52, 14.17 | 480, 476, 502 | 11.8 to 13.5 | 661, 650, 706 | 24.6 MiB | 66.9 MiB |
 
 Each run booted the standalone server with an old space of 384 MiB and SQLite storage from a cold page cache, then ran two plans, each a trial of one set, with an apply between them; no request load ran beside them, and the floor's margin covers section 15's load.
+The last two columns were measured again on 2027-01-02, as the files' size on disk, with the 38 largest packages of that day and the trial that installs the last one.
 A set larger than 38 packages needs a measured raise.
 
 **Restart cost.** An applied change only writes the store, and each pod installs it at its next start; the chart restarts nothing, so run `kubectl rollout restart deployment/<fullname>` once the screen's rollout view asks for a restart.
@@ -338,9 +343,10 @@ With one replica on a volume claim the old pod stops first (section 7), so the r
 With `LIBREDB_DATA_PERSISTENCE=ephemeral` and zero-config bootstrap, a new pod signs everyone out and generates a new admin password.
 Every pod start, an eviction, a drain or a scale-out included, installs the desired set, so replicas can differ until a planned restart; the rollout view shows each.
 
-**Registry outage.** Unlike section 16, a failed install does not hold the pod: the server starts, serves its bundled packages only, logs the failure at error and names it in the admin and rollout views as `install-failed`, and no boot retries it.
+**Registry outage.** A pod whose packages are all kept starts without the registry.
+Where one is missing, and unlike section 16, a failed install does not hold the pod: the server starts, serves its bundled packages only, logs the failure at error and names it in the admin and rollout views as `install-failed`, and no boot retries it.
 
-**NetworkPolicy.** Studio's container reads `https://registry.npmjs.org` on TCP 443, which the chart's policy already allows, as in section 16.
+**NetworkPolicy.** For what the store does not keep, and for the screen's catalog, Studio's container reads `https://registry.npmjs.org` on TCP 443, which the chart's policy already allows, as in section 16.
 
 `tests/unit/helm-chart-providers-screen.test.ts` pins these rules.
 

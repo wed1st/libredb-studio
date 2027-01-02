@@ -99,6 +99,8 @@ export interface PlanAnswer {
   readonly report: PlanReport;
   readonly claims: readonly PackageClaims[];
   readonly restartCost: RestartCost;
+  /** Whether the plan pins the catalog the server store keeps, since the registry did not answer. */
+  readonly catalogKept: boolean;
   /** Null for any action but a removal, and for the removal of a package Studio ships, whose engines stay. */
   readonly removal: (RemovalWarning & { readonly enginesKnown: boolean }) | null;
 }

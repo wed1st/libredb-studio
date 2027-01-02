@@ -5,7 +5,7 @@
  * what to do next.
  *
  * An answer that is not Studio's JSON, such as a proxy's timeout page, is said to come from in front of Studio: a plan
- * request waits up to four minutes (docs/API_DOCS.md), longer than many proxies wait.
+ * request waits up to three minutes (docs/API_DOCS.md), longer than many proxies wait.
  */
 import type { NewestVersion } from "@/lib/provider-install/engines-answer-types";
 import type { CatalogRowReason } from "@/lib/provider-install/report";

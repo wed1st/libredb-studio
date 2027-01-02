@@ -329,7 +329,7 @@ The time from the registry is mostly the wait for its answers, which differs fro
 
 ### Installing from the admin screen
 
-`LIBREDB_PROVIDER_INSTALL=store` keeps the deployment's provider set in the server store, where the admin screen writes it, and installs it at every boot.
+`LIBREDB_PROVIDER_INSTALL=store` keeps the deployment's provider set in the server store, where the admin screen writes it with the packages themselves, and serves it at every boot without the npm registry.
 Unset, empty, `off`, `false` and `0` are off, where the set, if any, comes from values (the chart's `providers.install`, a derived image or a mounted directory); any other value stops the boot by name.
 [`install-mode.ts`](../src/lib/provider-install/install-mode.ts) is the only reader of the switch and of the four variables read with it.
 
@@ -339,11 +339,20 @@ The desktop, Windows and Linux packages ship none, so store mode does not start 
 On Kubernetes the chart's `providers.screen` writes these variables and refuses the values store mode cannot work with ([HELM_CHART.md](HELM_CHART.md#17-provider-install-screen)).
 
 After the host core and before admission, the server reads the newest version of the provider set from its store: with the installer on, and otherwise where neither `LIBREDB_ENABLED_PROVIDERS` nor `GOVERNANCE_SOURCE` is set.
-In store mode it then installs that version afresh, at every boot, from the registry: every start of a replica in store mode whose set has a package to install needs the registry, or the mirror its proxy and CA variables lead to.
+In store mode it then installs that version from the packages the store keeps ([STORAGE.md](STORAGE.md#the-kept-packages)).
+A start whose packages are all kept sends no request, so a restart, a recreated container and a new replica serve the set while npm is unreachable.
+Only a package that is not kept whole, or a catalog that cannot be proven, is asked for at the registry, or at the mirror the proxy and CA variables lead to, and is kept afterwards; the log names it.
+Where the catalog has no row, or one the installer cannot be handed, every package of the set is downloaded again.
+That is the case at the first start after an upgrade from a Studio that kept no packages.
+A store that fails while the packages are read or written, or does not answer within 10 seconds, does not stop the install: the start downloads what it needs, and the log says what follows.
 Each replica has its own directory, `LIBREDB_PROVIDER_INSTALL_DIR/<host name>/`, so replicas that share a volume never touch each other's, and a boot first removes everything in it, each entry named in the log.
+In it each process makes one of its own with a random name, once it has something to install, and removes it when it ends.
+A process that is killed leaves it there until the next start under the same host name.
 No set an earlier boot left is adopted, even of the same digest: package code runs as the server's user in the installer's child admission and could have rewritten it, so only the directory this boot's installer wrote is trusted.
+The installer proves each kept package again: the catalog by its attestations, every other by the integrity the set pins.
 The installer is handed the packages of a version that holds a choice, without the choice, and no package to install starts no installer.
-The installer runs as a child process, never imported, into `set-<digest>` with `--owned-out`, `--report` and `--grants` when a grants file is set.
+The installer runs as a child process, never imported, into `set-<digest>` with `--owned-out`, `--keep`, `--registry-seconds 100` and `--report`, with `--from` when the store keeps a catalog the installer can be handed, and with `--grants` when a grants file is set.
+The server goes on as soon as the installer's report is written, and ends the child's process group if it still runs, as it does while a name lookup without an answer holds it.
 The child gets its own environment: `PATH`, `NODE_EXTRA_CA_CERTS`, `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`, their lowercase spellings and `NODE_USE_ENV_PROXY` when set, the server's bundled providers directory and a `TMPDIR`; never `JWT_SECRET`, the storage key or a database URL, since its child admission runs package code.
 The set directory is adopted as the operator providers directory, and admission reads it as it reads any operator directory.
 
@@ -361,7 +370,7 @@ Each failed read is logged at warn with its attempt and error.
 After that no saved choice is known, so every engine is in use unless `LIBREDB_ENABLED_PROVIDERS` names them, and with the installer on the failure is `install-store-unreadable`, naming the bound, the attempts and the last error.
 A store that lacks a setting of its own, such as PostgreSQL without `STORAGE_POSTGRES_URL`, is not waited for.
 A version that was read and cannot be understood is not asked for again.
-The bound fits the chart's startup budget with the screen on, at least 180 seconds: the 35-second wait plus the installer's 120-second deadline is 155 seconds, which leaves 25 seconds for the rest of the server's boot.
+The bound fits the chart's startup budget with the screen on, at least 180 seconds: the 35-second wait, up to 20 seconds for the kept packages, 10 at their read and 10 at their write, and the 100 seconds the installer has for the registry are 155 seconds, which leaves 25 seconds for the installer's own work and the rest of the server's boot.
 The start does not wait for the replica's own report, and after a store that did not answer the first one is written 60 seconds later.
 
 A boot that cannot install the desired set does not stop: it is the explicit state `install-failed`, logged at error with the failed digest and each rule and sentence, and the replica serves the bundled packages alone.
@@ -376,8 +385,12 @@ The rollout view still lists a stopped row and never counts it: a restart is req
 A replica killed without its shutdown (a lost node, `SIGKILL`, an out-of-memory kill) leaves its last row as it was, so it counts as running, and keeps "restart required" on, until it is ten minutes unseen.
 Every copy on one store needs the same installer setting: one without the installer follows no set that holds packages alone, so beside copies with it the rollout would go on asking for a restart.
 
-The child's heap is bounded at 256 MiB and its run at 120 seconds, killed with its process group past that, each more than twice the peak measured over the 38 installable packages of catalog 1.1.0.
+The child's heap is bounded at 256 MiB, more than twice the peak measured over the 38 installable packages of catalog 1.1.0.
+Its reads of the registry have 100 seconds together, or 20 for the catalog of the admin screen; after that the run ends as a failed registry read, and what it had read is kept.
+A run that still goes on after 150 seconds is killed with its process group.
 A server that stops while the installer runs kills its process group too.
+The child loads each package once before the server does, and one that does not end its loading is refused there after 30 seconds.
+If a package still keeps a server from starting, start it once without `LIBREDB_PROVIDER_INSTALL`, which serves the bundled packages alone; while it is unset the screen cannot change the set.
 Measured on 2026-12-15 under Node.js 24.24 with the built module against the public registry, a bundled directory holding no package, three runs of each set under `/usr/bin/time -v` with the process limited to 1 GiB of memory, the heap sampled every 5 ms with `v8.getHeapStatistics()`:
 
 | Packages | Heap used, peak (MiB) | Heap committed, peak (MiB) | Wall time (s) | Peak resident memory (MiB) |
@@ -387,20 +400,41 @@ Measured on 2026-12-15 under Node.js 24.24 with the built module against the pub
 
 The heap bound covers the installer process alone; its child admission is a process of its own.
 
+Measured on 2027-01-02 under Node.js 24.24 on a machine with other work on it, with SQLite storage and one bundled package: the time from the start of the server to its first answer of `/health`, for a set downloaded from the public registry by Studio as it was before it kept packages, and for the same set from the store with the registry refused:
+
+| Packages installed | From the registry (s) | From the store (s) |
+| --- | --- | --- |
+| 0 | 0.75 to 0.99 | 0.77 to 0.88 |
+| 1 | 2.6 to 4.3 | 1.4 to 1.6 |
+| 3 | 2.8 to 4.6 | 1.3 to 1.4 |
+| 10 | 5.0 to 9.0 | 2.0 to 2.1 |
+| 87 | 49 to 76 | 7.1 to 7.3 |
+
+With PostgreSQL and with LibreDB storage the times from the store are at most about a second longer, and no start from the store sent a request.
+With 87 packages the installer's largest process took 400 to 430 MiB, and the install directory held 52 MiB at its fullest.
+A trial needs more room there, since the served set, the tried one and the packages handed over and kept lie in it together: 9.6 MiB to install the 10th package and 67 MiB to install the last of the 38 largest, where a Studio that kept no packages needed 6.4 and 49 MiB.
+A start that runs out of room there fails by `install-pack-write` or `install-report-missing`, with the reason in the log, and a plan that runs out of it changes nothing.
+
 The admin screen's routes are listed in [API_DOCS.md](API_DOCS.md); off mode answers each with 409 and the reason the screen is read-only: `install-governance`, `install-local-storage` or `install-switch-off`.
 The screen is the part Provider packages and Provider set of Admin, Engines: in off mode it names that reason and renders no install control; in store mode it shows the verified catalog to plan from, each plan's trial, claims, restart cost and removal warning before it is applied, the rollout per replica, polled every 30 seconds while the page is visible, and the set's history to revert from.
 The catalog route runs the installer's `catalog` command as a child, as the boot runs `install`, and keeps a verified read for five minutes per replica; concurrent readers share one run.
+The newest catalog read is kept in the store and handed to the next read, so no replica shows an older one than another has seen.
 Its report pins the catalog by version, sequence and integrity, and each row says whether this Studio could install it, with the installer's reasons where not.
 
 A plan takes the desired set, changes one package, sorts it by name and pins it to the newest verified catalog, removals and reverts too.
 A version below the desired one needs `confirmDowngrade`, and the plan marks that package `downgrade`.
 Over a version that holds a choice the plan keeps it: an installed package is in use, a removed one loses its entry unless Studio ships it, and a plan that leaves no engine in use is refused as `choice-empty`.
 The plans route then tries the set with `install --trial` in a child, in a scratch directory of the replica's own directory that is removed afterwards, with `--grants` when a grants file is set.
+It is handed what the store keeps of the set, as a boot is, and the packages of a trial that passed are written into the store with the plan.
+While npm does not answer, a removal and a revert go on with the catalog the store keeps, and the plan says so; a package withdrawn since then is not known to it.
+An install of anything new needs the registry.
+A plan of the packages the set already holds is refused as `no-change`, unless the store does not keep one of them whole: then it is tried and applied as any other, which writes the package again.
+The screen has no control for that plan, only the route takes it; the next start that reaches the registry repairs the package as well.
 The trial's report states each passed package's lock digest and its verified manifest, so the route answers, for each ungranted engine, the claims its grant row would loosen, read as boot reads an operator grant, each with the package's value and the restrictive value Studio holds it at until then, and the grant row the operator would add, read as data by the SDK's manifest validator and never run.
 A trial that ran to its end, passed or refused, is stored as a plan for 15 minutes; one that did not is answered and not stored.
 
-The request waits for the trial: measured above at about 4 to 8 seconds for ten packages and up to 33 seconds for 38, within the child's 120 second deadline.
-When the replica's catalog read is older than five minutes, the request first reads the catalog in a child of the same deadline, so a proxy in front of Studio must allow a request of up to four minutes.
+The request waits for the trial: measured above at about 4 to 8 seconds for ten packages and up to 33 seconds for 38, within the 100 seconds the registry has and the child's 150-second deadline.
+When the replica's catalog read is older than five minutes, the request first reads the catalog, for which the registry has 20 seconds, so a proxy in front of Studio must allow a request of up to three minutes.
 One trial runs at a time per replica, and a second while it runs is answered 409 `trial-running`.
 The trial's child adds its own memory beside the server, at most the peak resident memory measured above.
 The catalog and plans routes answer 500 `installer-incomplete` before running a child when the installer or its admission module is gone since boot.

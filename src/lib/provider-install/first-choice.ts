@@ -6,7 +6,7 @@
  * None is made where something else decides the engines in use, and none where the operator brings connections of their
  * own, which may be of any engine.
  */
-import { packagesOfLocks } from "@/lib/provider-host/boot";
+import { type PackageOfLock, packagesOfLocks } from "@/lib/provider-host/boot";
 import { hasSeedSource } from "@/lib/seed/seed-sources";
 import { recordFirstVersion } from "@/lib/storage/first-version";
 import firstEngines from "../../../distribution/first-engines.json";
@@ -42,6 +42,7 @@ export function prepareFirstChoiceAtBoot(): boolean {
   if (isDecidedElsewhere() || hasSeedSource()) return true;
   const packages = packagesOfLocks();
   if (packages === false) return false;
-  recordFirstVersion(firstChoice(packages.bundled, packages.operator));
+  const names = (held: readonly PackageOfLock[]) => held.map(({ name }) => name);
+  recordFirstVersion(firstChoice(names(packages.bundled), names(packages.operator)));
   return true;
 }
