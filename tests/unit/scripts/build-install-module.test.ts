@@ -1,7 +1,7 @@
 /**
  * The installer's module (scripts/build-install-module.mjs): the provider installer (scripts/providers-install.ts)
- * built into one Node.js ES module that imports only `node:` built-ins, bundles only acorn and the four `@sigstore`
- * packages, carries each one's license text in its leading comment (the vendored text for `@sigstore/verify`, which
+ * built into one Node.js ES module that imports only `node:` built-ins, bundles only acorn, the four `@sigstore`
+ * packages and the provider catalog Studio comes with, carries each one's license text in its leading comment (the vendored text for `@sigstore/verify`, which
  * publishes no license file), exports `main`, `catalog` and `USAGE` alone, runs nothing when it is imported, and run as a
  * program runs `install` or `catalog` with the arguments after it.
  *
@@ -22,9 +22,11 @@ import { buildAdmitModule } from "../../../scripts/build-admit-module.mjs";
 import {
   buildInstallModule,
   INSTALL_BUNDLED_PACKAGES,
+  OWN_STUDIO_MODULE,
   VENDORED_LICENSES,
   vendoredLicenseFile,
 } from "../../../scripts/build-install-module.mjs";
+import { ownStudio } from "../../../scripts/own-studio.mjs";
 import { USAGE } from "../../../scripts/providers-install";
 import { removeScratch, scratchDirectory, writeLock } from "../../helpers/provider-artifacts";
 import { FIXTURES, integrityOf, RECORDED_CATALOG } from "../../helpers/provider-install-registry";
@@ -99,6 +101,39 @@ describe("the installer's module", () => {
       expect([name, comment.includes(`${name} ${version}:\n\n${notice.trimEnd()}\n`)]).toEqual([name, true]);
     }
     expect(fs.readdirSync(path.join(REPOSITORY_ROOT, "node_modules", "@sigstore", "verify"))).not.toContain("LICENSE");
+  });
+
+  test("the built module holds this Studio's version, its provider SDK's and the catalog it is pinned to, as scripts/own-studio.mjs reads them", async () => {
+    const own = ownStudio(REPOSITORY_ROOT);
+    const { outfile } = await buildInstallModule({
+      root: REPOSITORY_ROOT,
+      outfile: path.join(scratch, "own", "own.mjs"),
+      entry: `export { default as own } from "${OWN_STUDIO_MODULE}";\n`,
+    });
+    expect((await import(pathToFileURL(outfile).href)).own).toEqual(own);
+    const text = fs.readFileSync(built.outfile, "utf8");
+    expect(built.packages).toContain("@libredb/provider-catalog");
+    expect(text).toContain(own.catalog.integrity);
+  });
+
+  test("the build fails where the installed catalog is not the pinned one, and writes nothing", async () => {
+    const root = plantedRoot("other-catalog", "@libredb/provider-catalog", {
+      "package.json": JSON.stringify({ version: "1.1.0" }),
+    });
+    fs.writeFileSync(
+      path.join(root, "package.json"),
+      JSON.stringify({
+        version: "9.0.0",
+        dependencies: { "@libredb/provider-sdk": "0.23.0" },
+        devDependencies: { "@libredb/provider-catalog": "1.2.0" },
+      }),
+    );
+    const outfile = path.join(scratch, "other-catalog-out", "out.mjs");
+    const entry = `export { default as own } from "${OWN_STUDIO_MODULE}";\n`;
+    await expect(buildInstallModule({ root, outfile, entry })).rejects.toThrow(
+      "@libredb/provider-catalog 1.1.0 is installed and package.json pins 1.2.0: run bun install",
+    );
+    expect(fs.existsSync(outfile)).toBe(false);
   });
 
   test("the vendored license of @sigstore/verify names its source and is its repository's Apache-2.0 text, byte for byte", () => {
@@ -282,6 +317,34 @@ describe("the installer's module", () => {
     ]);
     expect(fs.readdirSync(out).sort()).toEqual(["@libredb", "providers.lock.json"]);
   }, 90_000);
+
+  test("run as a program without a pack or a registry, catalog lists the catalog built into the module and exits 3", () => {
+    const bundled = path.join(scratch, "catalog-bundled");
+    fs.mkdirSync(bundled);
+    writeLock(bundled, []);
+    const report = path.join(scratch, "own-catalog-report.json");
+    const run = spawnSync("node", ["--max-old-space-size=256", built.outfile, "catalog", "--report", report], {
+      encoding: "utf8",
+      timeout: 30_000,
+      env: {
+        ...process.env,
+        LIBREDB_BUNDLED_PROVIDERS_DIR: bundled,
+        NODE_USE_ENV_PROXY: "1",
+        HTTPS_PROXY: `http://127.0.0.1:${REFUSED_LOOPBACK_PORT}`,
+      },
+    });
+    if (run.error) throw run.error;
+    const { catalog } = ownStudio(REPOSITORY_ROOT);
+    const listed = JSON.parse(catalog.files["catalog.json"]) as { packages: Record<string, Record<string, unknown>> };
+    const read = JSON.parse(fs.readFileSync(report, "utf8"));
+    expect([run.status, read.outcome, read.from, read.catalog.version]).toEqual([
+      3,
+      "registry-failed",
+      "studio",
+      catalog.version,
+    ]);
+    expect(read.rows).toHaveLength(Object.values(listed.packages).flatMap(Object.keys).length);
+  }, 60_000);
 
   test("under Node.js too, a registry body that stops in the middle is a failed read once its signal is aborted", async () => {
     const source = JSON.stringify(path.join(REPOSITORY_ROOT, "scripts", "providers-install.ts"));

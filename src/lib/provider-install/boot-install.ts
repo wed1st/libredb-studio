@@ -27,7 +27,8 @@
  *    <scratch>/pack.json` and, when a grants file is set, `--grants`. `--owned-out` because no one else writes this directory. Its environment is `installerEnvironment`'s,
  *    never the server's. It asks the registry only for what the pack does not hold or prove.
  * 7. What came from the registry is kept in the store, also of a run that failed later, so the next start goes on from
- *    there. A store that refuses it is one line at warn.
+ *    there. A store that refuses it is one line at warn, and so is a kept catalog that did not prove where only an older
+ *    one judged the set.
  * 8. The report decides: `written` for the digest of the set handed over is success, its refusals naming the packages
  *    left out by themselves, which the file beside the lock names with their engines
  *    (src/lib/provider-host/providers-missing.ts); the refusals of any other report, a deadline
@@ -49,12 +50,7 @@ import path from "node:path";
 import { logger } from "@/lib/logger";
 import { type PackageOfLock, packagesOfLocks } from "@/lib/provider-host/boot";
 import type { MissingEngine } from "@/lib/provider-host/missing-engines";
-import {
-  isDate,
-  type MissingFileRead,
-  type MissingPackage,
-  readMissingFile,
-} from "@/lib/provider-host/providers-missing";
+import { type MissingFileRead, type MissingPackage, readMissingFile } from "@/lib/provider-host/providers-missing";
 import { publishedEngines } from "@/lib/provider-host/reserved-engines";
 import { adoptInstalledProvidersDirectory, takeProviderInstallDirectory } from "@/lib/provider-host/providers-dir";
 import { getStorageProvider } from "@/lib/storage/factory";
@@ -80,7 +76,15 @@ import {
   runInstallerChild,
   START_REGISTRY_SECONDS,
 } from "./installer-child";
-import { type HandedPack, handKept, type KeptPackageStore, keepUsed, keptRows, packageId } from "./kept-set";
+import {
+  type HandedPack,
+  handKept,
+  type KeptPackageStore,
+  keepUsed,
+  keptRows,
+  nameUnproven,
+  packageId,
+} from "./kept-set";
 import { type InstallReport, readInstallReport } from "./report";
 import { emptyReplicaDirectory, runDirectory } from "./run-directory";
 import { installDocument, type ProviderSetPackage } from "./set";
@@ -250,6 +254,7 @@ async function install(
         : await keepUsed(deps.store, inScratch("keep.json"), given, (pack) =>
             keptRows(pack, handed.packages, report.packages, deps.now().toISOString()),
           );
+    nameUnproven(given, report?.catalog.newest ?? null);
     const packages = handed.packages.map(({ name, version: at }) => ({
       name,
       version: at,
@@ -276,9 +281,7 @@ async function install(
         { route: ROUTE, version, reasons: report.notNewest },
       );
     }
-    // The kept catalog is of the day it was kept, and any other that judged the set was read in this run.
-    const isKeptCatalog = report?.catalog.newest?.version === given.pack?.content.catalog.version;
-    const missing = missingOf(out, given, isKeptCatalog ? given.catalogKeptAt : deps.now().toISOString());
+    const missing = missingOf(out, given);
     const isWritten = ({ name }: { readonly name: string }) => !missing.packages.some((pkg) => pkg.name === name);
     const written = handed.packages.filter(isWritten);
     const held = given.pack?.content.packages ?? [];
@@ -316,15 +319,13 @@ function enginesOf(name: string, given: HandedPack): readonly MissingEngine[] {
 
 /**
  * What the installer left out of `out`, with what only the store knows: that the pack held no archive of a package since
- * the kept one is changed, and the day `catalogOf` of the catalog that does not have a version, where that is a date.
+ * the kept one is changed.
  */
-function missingOf(out: string, given: HandedPack, catalogOf: string | undefined): MissingFileRead {
+function missingOf(out: string, given: HandedPack): MissingFileRead {
   const { packages, problem } = readMissingFile(out);
-  const known = packages.map((pkg): MissingPackage => {
-    if (pkg.rule === "install-kept-gone" && given.rows.has(pkg.name)) return { ...pkg, rule: "install-kept-damaged" };
-    if (pkg.rule !== "install-not-in-catalog" || catalogOf === undefined || !isDate(catalogOf)) return pkg;
-    return { ...pkg, about: { ...pkg.about, date: catalogOf } };
-  });
+  const known = packages.map((pkg): MissingPackage =>
+    pkg.rule === "install-kept-gone" && given.rows.has(pkg.name) ? { ...pkg, rule: "install-kept-damaged" } : pkg,
+  );
   return { packages: known, problem };
 }
 

@@ -19,13 +19,21 @@
  *   the registry signature nor either attestation covers it), so the check rests on the registry's TLS answer alone; it
  *   is defence in depth behind the signed catalog row (lead decision Q1 of the plan).
  *
+ * A provider catalog published since `FIRST_SIGNED_SEQUENCE` proves itself as well: `install-catalog-signature` holds the
+ * Sigstore bundle in its own `catalog.sigstore.json` to the same roots, the same workflow and every file of the package,
+ * so it can be proven wherever its bytes came from, and it takes the place of `install-provenance` for it. Both checks
+ * hold the certificate to the source repository too, since a caller in another repository would share the workflow's
+ * address.
+ *
  * A malformed document the registry served is a refusal of the check that read it. An error that is neither, such as
  * a failure inside `@sigstore/verify` other than its own validation and verification errors, is raised.
  */
 import { createHash, verify as verifySignature } from "node:crypto";
-import { bundleFromJSON, type Envelope, ValidationError } from "@sigstore/bundle";
+import { bundleFromJSON, ValidationError } from "@sigstore/bundle";
 import { TrustedRoot } from "@sigstore/protobuf-specs";
 import {
+  PolicyError,
+  type SignedEntity,
   type Signer,
   type TrustMaterial,
   toSignedEntity,
@@ -34,12 +42,18 @@ import {
   Verifier,
 } from "@sigstore/verify";
 import { isRecord } from "@/lib/is-record";
+import { decodeJson } from "@/lib/provider-host/provider-artifact";
 import npmKeys from "./npm-keys.json";
+import { CATALOG_PACKAGE } from "./package-rules";
 import trustedRoot from "./sigstore-trusted-root.json";
 
-/** The rule ids of the four checks, as the installer prints them. */
+/** The rule ids of the checks, as the installer prints them. */
 export type VerifyRule =
-  "install-integrity" | "install-registry-signature" | "install-provenance" | "install-trusted-publisher";
+  | "install-integrity"
+  | "install-registry-signature"
+  | "install-provenance"
+  | "install-trusted-publisher"
+  | "install-catalog-signature";
 
 /** One package version, as the set names it. */
 export interface PackageVersion {
@@ -70,6 +84,23 @@ export const PROVENANCE_SUBJECT_ALTERNATIVE_NAME =
 /** The OIDC issuer of GitHub Actions, the only issuer the signing certificate may name. */
 export const PROVENANCE_ISSUER = "https://token.actions.githubusercontent.com";
 
+/** The repository the release workflow ran for, which the signing certificate states beside the workflow's address. */
+export const SOURCE_REPOSITORY = "https://github.com/libredb/libredb-studio-plugins";
+
+/** The certificate extension that states it, the one sigstore/fulcio lists as "Source Repository URI". */
+const SOURCE_REPOSITORY_OID = [1, 3, 6, 1, 4, 1, 57264, 1, 12];
+
+/** The file of the catalog package that holds the signature of every other file of it. */
+export const CATALOG_SIGNATURE_FILE = "catalog.sigstore.json";
+
+/** What a catalog's signature is about, as its statement says. */
+export const CATALOG_PREDICATE_TYPE = "https://github.com/libredb/libredb-studio-plugins/provider-catalog/v1";
+
+/** The sequence of the first catalog the release signed: a later catalog without its signature is not ours. */
+export const FIRST_SIGNED_SEQUENCE = 75;
+
+const IN_TOTO_PAYLOAD = "application/vnd.in-toto+json";
+const IN_TOTO_STATEMENT = "https://in-toto.io/Statement/v1";
 const SLSA_PROVENANCE_V1 = "https://slsa.dev/provenance/v1";
 
 /**
@@ -218,13 +249,13 @@ export function statementReason(
   id: PackageVersion,
   sha512Hex: string,
 ): string | null {
-  if (payloadType !== "application/vnd.in-toto+json") {
-    return `the envelope's payloadType is ${JSON.stringify(payloadType)}, not "application/vnd.in-toto+json"`;
+  if (payloadType !== IN_TOTO_PAYLOAD) {
+    return `the envelope's payloadType is ${JSON.stringify(payloadType)}, not "${IN_TOTO_PAYLOAD}"`;
   }
   const workflow = ["predicate", "buildDefinition", "externalParameters", "workflow"];
   const subjects = at(statement, "subject");
   const expected: readonly [string, unknown, unknown][] = [
-    ["_type", at(statement, "_type"), "https://in-toto.io/Statement/v1"],
+    ["_type", at(statement, "_type"), IN_TOTO_STATEMENT],
     ["predicateType", at(statement, "predicateType"), SLSA_PROVENANCE_V1],
     ["subject.length", Array.isArray(subjects) ? subjects.length : undefined, 1],
     ["subject[0].name", at(subjects, 0, "name"), `pkg:npm/${id.name.replace(/^@/, "%40")}@${id.version}`],
@@ -234,11 +265,7 @@ export function statementReason(
       at(statement, "predicate", "buildDefinition", "buildType"),
       "https://slsa-framework.github.io/github-actions-buildtypes/workflow/v1",
     ],
-    [
-      `${workflow.join(".")}.repository`,
-      at(statement, ...workflow, "repository"),
-      "https://github.com/libredb/libredb-studio-plugins",
-    ],
+    [`${workflow.join(".")}.repository`, at(statement, ...workflow, "repository"), SOURCE_REPOSITORY],
     [`${workflow.join(".")}.path`, at(statement, ...workflow, "path"), ".github/workflows/release.yml"],
     [`${workflow.join(".")}.ref`, at(statement, ...workflow, "ref"), "refs/heads/main"],
   ];
@@ -255,6 +282,148 @@ function sigstoreFailure(error: unknown): string {
   if (error instanceof VerificationError)
     return `the Sigstore bundle does not verify (${error.code}): ${error.message}`;
   throw error;
+}
+
+/**
+ * The day a bundle was signed: the earliest time its verifier goes by. That is a timestamp authority's, or a log entry's
+ * with its promise; the verifier passes over an entry without one, so its time proves nothing.
+ */
+export function timeOf(timestamps: SignedEntity["timestamps"]): Date {
+  const times = timestamps.flatMap((entry) => {
+    if (entry.$case === "timestamp-authority") return [entry.timestamp.signingTime.getTime()];
+    return entry.tlogEntry.inclusionPromise === undefined ? [] : [Number(entry.tlogEntry.integratedTime) * 1000];
+  });
+  return new Date(Math.min(...times));
+}
+
+/** What a verified bundle signed, and when. */
+export interface VerifiedStatement {
+  /** The envelope's payload type, which the signature covers. */
+  readonly envelopeType: string;
+  /** The parsed payload, undefined for one that is not JSON. */
+  readonly statement: unknown;
+  readonly at: Date;
+}
+
+/**
+ * What `bundle` signed, its Sigstore bundle verified against the trust material and its certificate held to the release
+ * workflow on main and to its source repository, or why it is refused.
+ * @param bundle the Sigstore bundle, as JSON
+ * @param trust the Sigstore trust material
+ * @param source the source repository the certificate has to name
+ */
+export function verifiedStatement(
+  bundle: unknown,
+  trust: TrustMaterial,
+  source: string = SOURCE_REPOSITORY,
+): VerifiedStatement | string {
+  if (!isRecord(bundle)) return "the Sigstore bundle is malformed: it is not a JSON object";
+  try {
+    const parsed = bundleFromJSON(bundle);
+    const { content } = parsed;
+    if (content.$case !== "dsseEnvelope") {
+      return "the Sigstore bundle carries a message signature, not an in-toto envelope";
+    }
+    const entity = toSignedEntity(parsed);
+    const verifier = new Verifier(trust);
+    let signer: Signer;
+    try {
+      signer = verifier.verify(entity, { oids: [{ oid: { id: SOURCE_REPOSITORY_OID }, value: Buffer.from(source) }] });
+    } catch (error) {
+      if (!(error instanceof PolicyError)) throw error;
+      // The policy is judged last, so the rest holds, and a stranger is named by the workflow that signed.
+      return (
+        identityReason(verifier.verify(entity).identity) ??
+        `the signing certificate does not name the source repository ${source}`
+      );
+    }
+    const identity = identityReason(signer.identity);
+    if (identity !== null) return identity;
+    const { payloadType, payload } = content.dsseEnvelope;
+    return { envelopeType: payloadType, statement: decodeJson(payload)?.value, at: timeOf(entity.timestamps) };
+  } catch (error) {
+    return sigstoreFailure(error);
+  }
+}
+
+/** The day `bundle` states it was signed, of a catalog that is proven or trusted already: nothing is verified here. */
+export function signatureDate(bundle: unknown): Date {
+  return timeOf(toSignedEntity(bundleFromJSON(bundle)).timestamps);
+}
+
+/**
+ * The day npm's provenance document `attestations` states, once `verifyProvenance` has passed it, or null without one: a
+ * catalog from before `FIRST_SIGNED_SEQUENCE` has no other.
+ */
+export function provenanceDate(attestations: unknown): Date | null {
+  const entries = at(attestations, "attestations");
+  const provenance = Array.isArray(entries)
+    ? entries.find((entry) => at(entry, "predicateType") === SLSA_PROVENANCE_V1)
+    : undefined;
+  return provenance === undefined ? null : signatureDate(at(provenance, "bundle"));
+}
+
+/**
+ * Why a verified statement is not the one about the catalog package of `version` that holds `files`, or null when it is:
+ * its kind, what it is about, which catalog, and every file but the signature with its sha256, no more and no less.
+ */
+export function catalogStatementReason(
+  envelopeType: string,
+  statement: unknown,
+  version: string,
+  files: ReadonlyMap<string, Uint8Array>,
+): string | null {
+  const json = (name: string) => decodeJson(files.get(name) ?? new Uint8Array())?.value;
+  const sequence = at(json("catalog.json"), "sequence");
+  const stated: readonly [string, string, unknown, unknown][] = [
+    ["the signed text is of another kind", "payloadType", envelopeType, IN_TOTO_PAYLOAD],
+    ["the signed text is of another kind", "_type", at(statement, "_type"), IN_TOTO_STATEMENT],
+    ["the signed text is not about a catalog", "predicateType", at(statement, "predicateType"), CATALOG_PREDICATE_TYPE],
+    ["it is signed for another catalog", "package", at(statement, "predicate", "package"), CATALOG_PACKAGE],
+    ["it is signed for another catalog", "version", at(statement, "predicate", "version"), version],
+    ["it is signed for another catalog", "sequence", at(statement, "predicate", "sequence"), sequence],
+  ];
+  for (const [what, member, actual, wanted] of stated) {
+    if (actual !== wanted) return `${what}: its ${member} is ${JSON.stringify(actual)}, not ${JSON.stringify(wanted)}`;
+  }
+  const own = at(json("package.json"), "version");
+  if (own !== version) return `its package.json states version ${JSON.stringify(own)}, not ${JSON.stringify(version)}`;
+  if (version !== `1.${sequence}.0`) return `its version ${version} is not 1.${sequence}.0, the one of its sequence`;
+  const subjects = at(statement, "subject");
+  if (!Array.isArray(subjects)) return "the signed text names no files";
+  const signed = new Map(subjects.map((subject) => [at(subject, "name"), at(subject, "digest", "sha256")]));
+  if (signed.size !== subjects.length) {
+    const names = subjects.map((subject) => at(subject, "name"));
+    return `${names.find((name, index) => names.indexOf(name) !== index)} is signed twice`;
+  }
+  for (const [name, bytes] of files) {
+    if (name === CATALOG_SIGNATURE_FILE) continue;
+    if (!signed.has(name)) return `${name} is not signed`;
+    if (signed.get(name) !== createHash("sha256").update(bytes).digest("hex")) return `${name} is not the signed one`;
+  }
+  const missing = [...signed.keys()].find((name) => !files.has(name as string));
+  return missing === undefined ? null : `${missing} is missing`;
+}
+
+/**
+ * `install-catalog-signature`: the catalog package proves itself by the signature in its own files, whatever the place its
+ * bytes came from. Nothing takes the place of a signature that is there and does not prove it.
+ * @param catalog the version the package is asked for under, and every file of it by its path
+ * @param trust the Sigstore trust material
+ * @returns the day it was signed, or the refusal
+ */
+export function verifyCatalogSignature(
+  { version, files }: { readonly version: string; readonly files: ReadonlyMap<string, Uint8Array> },
+  trust: TrustMaterial,
+): { readonly provenAt: Date } | VerifyRefusal {
+  const refused = (reason: string) => refusal("install-catalog-signature", { name: CATALOG_PACKAGE, version }, reason);
+  const signature = files.get(CATALOG_SIGNATURE_FILE);
+  if (signature === undefined) return refused(`it holds no ${CATALOG_SIGNATURE_FILE}`);
+  const read = verifiedStatement(decodeJson(signature)?.value, trust);
+  const reason =
+    typeof read === "string" ? read : catalogStatementReason(read.envelopeType, read.statement, version, files);
+  if (reason !== null) return refused(`its ${CATALOG_SIGNATURE_FILE} does not prove it: ${reason}`);
+  return { provenAt: (read as VerifiedStatement).at };
 }
 
 /**
@@ -290,26 +459,10 @@ export function verifyProvenance(
       `the version has ${provenance.length} SLSA v1 provenance attestations, not exactly one`,
     );
   }
-  let signer: Signer;
-  let envelope: Envelope;
-  try {
-    const bundle = bundleFromJSON(provenance[0].bundle);
-    if (bundle.content.$case !== "dsseEnvelope") {
-      return refusal(
-        "install-provenance",
-        id,
-        "the Sigstore bundle carries a message signature, not an in-toto envelope",
-      );
-    }
-    signer = new Verifier(trust).verify(toSignedEntity(bundle));
-    envelope = bundle.content.dsseEnvelope;
-  } catch (error) {
-    return refusal("install-provenance", id, sigstoreFailure(error));
-  }
-  const identity = identityReason(signer.identity);
-  if (identity !== null) return refusal("install-provenance", id, identity);
+  const read = verifiedStatement(provenance[0].bundle, trust);
+  if (typeof read === "string") return refusal("install-provenance", id, read);
   const sha512Hex = Buffer.from(integrity.slice("sha512-".length), "base64").toString("hex");
-  const statement = statementReason(envelope.payloadType, JSON.parse(envelope.payload.toString("utf8")), id, sha512Hex);
+  const statement = statementReason(read.envelopeType, read.statement, id, sha512Hex);
   return statement === null ? null : refusal("install-provenance", id, statement);
 }
 

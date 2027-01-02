@@ -6,6 +6,11 @@
  * command's module (scripts/build-lock-module.mjs). Its child admission is `providers-admit.mjs` beside it
  * (scripts/build-admit-module.mjs), so every place that carries this module carries that one too.
  *
+ * It carries what this build knows of itself (scripts/own-studio.mjs): the version, the provider SDK's and the provider
+ * catalog the root package.json pins, as the text of one module `OWN_STUDIO_MODULE` that a plugin answers. So no channel
+ * has one more file to copy, and nothing of it is in the Next.js build. A tree whose installed catalog is not the pinned
+ * one fails the build. The catalog adds 0.45 MB to the module.
+ *
  * It makes one esbuild call: the entry is esbuild's `stdin` entry, which exports `USAGE`, a `main` that runs the
  * installer with the child admission beside the module and a `catalog` that runs its catalog command, so the script's
  * `#!/usr/bin/env bun` line stays out of the module. It bundles every module the installer reaches, `@/` imports
@@ -15,8 +20,8 @@
  * name to its `node:` form, and an ES module has no `require` binding, so the module defines one with
  * `createRequire(import.meta.url)` after its leading comment.
  *
- * Each package it bundles must be one `INSTALL_BUNDLED_PACKAGES` names: acorn through the lock command, and the four
- * `@sigstore` packages the verifier runs (src/lib/provider-install/verify.ts). Each license asks that its notice travel
+ * Each package it bundles must be one `INSTALL_BUNDLED_PACKAGES` names: acorn through the lock command, the four
+ * `@sigstore` packages the verifier runs (src/lib/provider-install/verify.ts) and the provider catalog. Each license asks that its notice travel
  * with every copy, so the module begins with a comment holding, for each, its name, version and the text of its
  * license file as installed, read at build time. A package that publishes no license file takes the text committed
  * under `VENDORED_LICENSES` as `<name>@<version>.txt` (a scope's `/` written `__`), whose first line names its source:
@@ -42,6 +47,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import { inputPackage } from "./build-lock-module.mjs";
+import { ownStudio } from "./own-studio.mjs";
+
+/** What the module imports of this build of Studio, answered by `ownStudio`. */
+export const OWN_STUDIO_MODULE = "libredb:own-studio";
 
 /**
  * The entry of the module: `USAGE`, a `main` whose child admission is `providers-admit.mjs` beside the module, and the
@@ -53,13 +62,15 @@ import { inputPackage } from "./build-lock-module.mjs";
 export const INSTALL_MODULE_ENTRY = [
   'import { realpathSync } from "node:fs";',
   'import { fileURLToPath } from "node:url";',
-  'import { catalog as readCatalog, defaultChannel, main as install, USAGE } from "./scripts/providers-install.ts";',
+  'import { catalog as readCatalog, defaultChannel, install, USAGE } from "./scripts/providers-install.ts";',
+  `import own from "${OWN_STUDIO_MODULE}";`,
   "export { USAGE };",
+  'const channel = () => defaultChannel(fileURLToPath(new URL("./providers-admit.mjs", import.meta.url)), own);',
   "export function main(argv) {",
-  '  return install(argv, fileURLToPath(new URL("./providers-admit.mjs", import.meta.url)));',
+  "  return install(argv, channel());",
   "}",
   "export function catalog(argv) {",
-  '  return readCatalog(argv, defaultChannel(fileURLToPath(new URL("./providers-admit.mjs", import.meta.url))));',
+  "  return readCatalog(argv, channel());",
   "}",
   "const program = process.argv[1];",
   "if (program !== undefined && realpathSync(program) === realpathSync(fileURLToPath(import.meta.url))) {",
@@ -74,8 +85,12 @@ export const INSTALL_MODULE_ENTRY = [
   "",
 ].join("\n");
 
+/** The package the carried catalog is from: its files come through `ownStudio`, which no input path names. */
+const CATALOG_PACKAGE = "@libredb/provider-catalog";
+
 /** The packages the module may bundle, reviewed with each addition. */
 export const INSTALL_BUNDLED_PACKAGES = Object.freeze([
+  CATALOG_PACKAGE,
   "@sigstore/bundle",
   "@sigstore/core",
   "@sigstore/protobuf-specs",
@@ -105,6 +120,24 @@ const NODE_PREFIX_PLUGIN = {
     );
   },
 };
+
+/**
+ * Answers `OWN_STUDIO_MODULE` with what `ownStudio` reads at `root`.
+ * @param {string} root
+ */
+function ownStudioPlugin(root) {
+  return {
+    name: OWN_STUDIO_MODULE,
+    /** @param {import("esbuild").PluginBuild} pluginBuild */
+    setup(pluginBuild) {
+      pluginBuild.onResolve({ filter: /^libredb:own-studio$/ }, () => ({ path: "json", namespace: OWN_STUDIO_MODULE }));
+      pluginBuild.onLoad({ filter: /^json$/, namespace: OWN_STUDIO_MODULE }, () => ({
+        contents: JSON.stringify(ownStudio(root)),
+        loader: "json",
+      }));
+    },
+  };
+}
 
 /**
  * The vendored license file of `name` at `version` under `root`.
@@ -163,7 +196,7 @@ export async function buildInstallModule({
     write: false,
     metafile: true,
     logLevel: "warning",
-    plugins: [NODE_PREFIX_PLUGIN],
+    plugins: [NODE_PREFIX_PLUGIN, ownStudioPlugin(root)],
     // The scripts it bundles each run their own command under `if (import.meta.main)`, which Node.js 24 sets for the
     // program it runs, so run as a program the module would run the lock command first; only the entry's own check runs.
     define: { "import.meta.main": "false" },
@@ -172,7 +205,9 @@ export async function buildInstallModule({
   const imports = [
     ...new Set(Object.values(result.metafile.outputs).flatMap((output) => output.imports.map((item) => item.path))),
   ].sort();
-  const packages = [...new Set(inputs.map(inputPackage))].filter((name) => name !== null).sort();
+  const packageOf = (/** @type {string} */ input) =>
+    input === `${OWN_STUDIO_MODULE}:json` ? CATALOG_PACKAGE : inputPackage(input);
+  const packages = [...new Set(inputs.map(packageOf))].filter((name) => name !== null).sort();
   const failures = [
     ...packages
       .filter((name) => !INSTALL_BUNDLED_PACKAGES.includes(name))

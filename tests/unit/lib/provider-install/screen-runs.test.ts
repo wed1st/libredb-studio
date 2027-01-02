@@ -16,7 +16,6 @@ import {
   CATALOG_CACHE_MS,
   forgetScreenRuns,
   readCatalog,
-  readKeptCatalog,
   runTrial,
   type ScreenRunDependencies,
 } from "@/lib/provider-install/screen-runs";
@@ -63,6 +62,15 @@ function catalogReport(outcome = "read") {
     schema: CATALOG_REPORT_SCHEMA,
     outcome,
     catalog: outcome === "read" ? { version: "1.3.1", sequence: 15, integrity: INTEGRITY } : null,
+    date: null,
+    from: outcome === "read" ? "registry" : null,
+    studio: "2.10.0",
+    problem:
+      outcome === "registry-failed"
+        ? { registry: "registry.npmjs.org", kind: "answered", answer: "HTTP 503" }
+        : outcome === "refused"
+          ? { registry: "registry.npmjs.org", kind: "refused", answer: null }
+          : null,
     rows: [],
     refusals:
       outcome === "read"
@@ -162,6 +170,25 @@ describe("readCatalog", () => {
     expect([...store.kept.values()]).toEqual([acme, keptCatalogRow("1.4.0", { keptAt: "2026-12-15T10:00:00.000Z" })]);
   });
 
+  test("a kept catalog newer than the one the run answers did not prove, and one line names both", async () => {
+    await store.keepPackages([keptCatalogRow("9.9.9")]);
+    const warn = spyOn(logger, "warn").mockImplementation(() => {});
+    const { value } = deps((request) => {
+      writeKept(request, packOf("1.3.1", []));
+      return { report: catalogReport() };
+    });
+    expect((await readCatalog(config, value)).ok).toBe(true);
+    const said = warn.mock.calls;
+    warn.mockRestore();
+    expect(said).toEqual([
+      [
+        "The kept provider catalog cannot be used, so an older one is, and a withdrawal in between is not known",
+        { route: "provider-install", catalog: `${CATALOG_NAME}@9.9.9`, used: `${CATALOG_NAME}@1.3.1` },
+      ],
+    ]);
+    expect([...store.kept.keys()]).toEqual([`${CATALOG_NAME}@1.3.1`]);
+  });
+
   test("a store that cannot be read or written leaves the read as it is", async () => {
     const warn = spyOn(logger, "warn").mockImplementation(() => {});
     try {
@@ -181,6 +208,41 @@ describe("readCatalog", () => {
     } finally {
       warn.mockRestore();
     }
+  });
+
+  test("a registry that does not answer leaves the newest catalog known, by one run, and the next reader asks again", async () => {
+    const known = { ...catalogReport("registry-failed"), catalog: catalogReport().catalog, from: "studio" };
+    const { value, requests } = deps(() => ({ report: known, run: { code: 3 } }));
+    const read = await readCatalog(config, value);
+    expect(read).toMatchObject({
+      ok: true,
+      report: { from: "studio", catalog: { version: "1.3.1" } },
+      failure: {
+        ok: false,
+        status: 502,
+        reason: "catalog-registry-failed",
+        refusals: [{ rule: "install-registry", subject: "https://registry.npmjs.org/x", sentence: "HTTP 503" }],
+      },
+    });
+    expect(requests.length).toBe(1);
+    await readCatalog(config, value);
+    expect(requests.length).toBe(2);
+    const answers = deps(() => ({ report: catalogReport() }));
+    expect(await readCatalog(config, answers.value)).toMatchObject({ ok: true, failure: null });
+  });
+
+  test("a catalog of the registry that is refused leaves the newest known too, and a run whose pack failed is a failure", async () => {
+    const refused = { ...catalogReport("refused"), catalog: catalogReport().catalog, from: "kept" };
+    const { value, requests } = deps(() => ({ report: refused, run: { code: 1 } }));
+    expect(await readCatalog(config, value)).toMatchObject({
+      ok: true,
+      report: { from: "kept", problem: { kind: "refused" } },
+      failure: { ok: false, status: 502, reason: "catalog-refused" },
+    });
+    await readCatalog(config, value);
+    expect(requests.length).toBe(2);
+    const unwritten = deps(() => ({ report: { ...refused, problem: null }, run: { code: 1 } }));
+    expect(await readCatalog(config, unwritten.value)).toMatchObject({ ok: false, reason: "catalog-refused" });
   });
 
   test("a failed read is answered with its status, reason and refusals, and never kept", async () => {
@@ -212,30 +274,6 @@ describe("readCatalog", () => {
       return {};
     });
     expect(await readCatalog(config, garbled.value)).toMatchObject({ ok: false, reason: "catalog-report-missing" });
-  });
-});
-
-describe("readKeptCatalog", () => {
-  test("reads the kept catalog without the registry, and the next reader asks the registry again", async () => {
-    await store.keepPackages([keptCatalogRow("1.3.0")]);
-    const { value, requests } = deps((request) => {
-      expect(handedPack(request)).toEqual(packOf("1.3.0", []));
-      return { report: catalogReport() };
-    });
-    expect(await readKeptCatalog(config, value)).toMatchObject({ ok: true, report: { catalog: { version: "1.3.1" } } });
-    const [request] = requests as [InstallerChildRequest];
-    expect(request.args).toEqual(["--from", path.join(path.dirname(request.report), "pack.json"), "--offline"]);
-    await readCatalog(config, value);
-    expect(requests.length).toBe(2);
-  });
-
-  test("without a kept catalog no child starts, and one the installer refuses is none", async () => {
-    const { value, requests } = deps(() => ({ report: catalogReport("refused"), run: { code: 1 } }));
-    expect(await readKeptCatalog(config, value)).toBeNull();
-    expect(requests).toEqual([]);
-    await store.keepPackages([keptCatalogRow("1.3.0")]);
-    expect(await readKeptCatalog(config, value)).toBeNull();
-    expect(requests.length).toBe(1);
   });
 });
 

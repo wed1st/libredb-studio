@@ -47,6 +47,10 @@ const CATALOG = {
   schema: "libredb.provider-catalog-report/1",
   outcome: "read",
   catalog: CATALOG_PIN,
+  date: null,
+  from: "registry",
+  studio: "2.10.0",
+  problem: null,
   rows: [
     row(REDIS, "0.1.4", INT("R")),
     row(REDIS, "0.1.1", INT("Q")),

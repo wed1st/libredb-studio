@@ -4,8 +4,11 @@
  * the role. Every answer first checks the mode: off mode answers 409 with the reason the screen is
  * read-only (./screen-guard.ts), and a mutating route records that refusal as a `provider_set` audit event.
  *
- * - `catalogAnswer`: the newest catalog the installer verified (./screen-runs.ts), each row with whether the desired set
- *   holds it, at that version (`same`) or another (`other-version`).
+ * - `catalogAnswer`: the newest catalog there is (./screen-runs.ts), with its day, where it came from, whether it is more
+ *   than thirty days old and, where the registry did not answer or its catalog is refused, which one and what went wrong
+ *   (`problem`); each row with
+ *   whether the desired set holds it, at that version (`same`) or another (`other-version`); and for each package the
+ *   newest version that fits this Studio and the one above it that needs a newer Studio (./fitting.ts).
  * - `planAnswer`: the candidate set of one action (./plan-set.ts) tried by the installer as a child; a trial that ran
  *   to its end, passed or refused, is stored as a plan expiring in 15 minutes, with `{ install, claims, removal }` as
  *   its report, and answered 201 with that report less each package's manifest bytes, each ungranted engine's stated
@@ -14,7 +17,8 @@
  *   that did not run to its end is answered and not stored, one the client cancelled by no longer waiting (the
  *   request's signal) included. The packages a passed trial used are written into the store with the plan. A plan of the
  *   packages the desired set holds is one only while the store does not keep one of them whole. A removal and a revert go
- *   on with the catalog the store keeps while the registry does not answer, and the answer says so (`catalogKept`).
+ *   on with the newest other catalog while the registry does not answer or its catalog is refused, and the answer names it
+ *   (`catalogKept`).
  * - `applyAnswer`: a stored plan applied by the store's compare and set as the next set version. A removal is applied
  *   only through DELETE with its plan (`removal` names the package), any other plan only through the apply route.
  * - `installStatus`: the `install` member of GET /api/admin/providers: off mode with its reason, or store mode with the
@@ -50,6 +54,7 @@ import {
 } from "@/lib/storage/types";
 import type { ProviderInstallConfig } from "./boot-install";
 import { isProviderPackageName } from "./document-forms";
+import { newestThatFits } from "./fitting";
 import { reportClaims } from "./grant-claims";
 import type { InstallerChildRequest, InstallerChildRun } from "./installer-child";
 import { ADMISSION_MODULE, type InstallerProblem } from "./installer-files";
@@ -59,10 +64,16 @@ import { compareVersions } from "./package-rules";
 import { candidateSet, type Candidate, type CandidateInput, type PlanRequest, readPlanRequest } from "./plan-set";
 import { removalWarning, type SeededConnection } from "./removal-warning";
 import { replicaFailure } from "./replica-report";
-import { type InstallReport, readInstallReport, type RunRefusal } from "./report";
+import {
+  type CatalogReportRow,
+  type CatalogRowReason,
+  type InstallReport,
+  readInstallReport,
+  type RunRefusal,
+} from "./report";
 import { RECENT_REPLICA_MS, type RestartFacts, restartCost } from "./restart-cost";
 import { installUnavailable } from "./screen-guard";
-import { type CatalogRead, readCatalog, readKeptCatalog, runTrial } from "./screen-runs";
+import { type CatalogFailure, type KnownCatalogRead, readCatalog, runTrial } from "./screen-runs";
 import { INSTALL_UNAVAILABLE_SENTENCES, type InstallUnavailableReason } from "./screen-sentences";
 import type { ProviderSetPackage, SetVersionContent } from "./set";
 import { readStoredSet, refusedPlace, type StoredSetRefusal } from "./stored-set";
@@ -264,9 +275,37 @@ function installerOutput(stderr: string, config: ProviderInstallConfig): string[
 }
 
 /** The answer of a catalog the installer could not read. */
-function catalogFailure(read: CatalogRead & { ok: false }, config: ProviderInstallConfig): ScreenAnswer {
+function catalogFailure(read: CatalogFailure, config: ProviderInstallConfig): ScreenAnswer {
   return refusal(read.status, read.reason, "The installer could not read the provider catalog.", {
     refusals: answeredRefusals(read.refusals, config),
+  });
+}
+
+/** What the registry did in place of giving its catalog, and what the installer says of it; null where it gave one. */
+function problemOf({ failure }: KnownCatalogRead, config: ProviderInstallConfig) {
+  if (failure === null) return null;
+  const sentence = failure.refusals.map((each) => withoutPaths(each.sentence, config)).join("; ");
+  return { ...failure.problem, sentence };
+}
+
+/** How old a catalog can be before it is said to be old. */
+const CATALOG_OLD_MS = 30 * 24 * 60 * 60 * 1000;
+
+/** What each package of `rows` has for this Studio, in the catalog's order. */
+function fittingVersions(rows: readonly CatalogReportRow[]) {
+  return [...Map.groupBy(rows, ({ name }) => name)].map(([name, versions]) => {
+    const { fits, beyond } = newestThatFits(versions);
+    return {
+      name,
+      fits: fits?.version ?? null,
+      beyond:
+        beyond === null
+          ? null
+          : {
+              version: beyond.version,
+              sentence: (beyond.reasons as [CatalogRowReason])[0].sentence,
+            },
+    };
   });
 }
 
@@ -281,7 +320,7 @@ export async function catalogAnswer(deps: ScreenDependencies): Promise<ScreenAns
   const read = await readCatalog(mode.config, deps);
   if (!read.ok) return catalogFailure(read, mode.config);
   const held = desired?.set.packages ?? [];
-  const rows = read.report.rows.map(({ name, version, row, installable, reasons }) => {
+  const rows = read.report.rows.map(({ name, version, row, needs, installable, reasons }) => {
     const same = held.find((pkg) => pkg.name === name);
     return {
       name,
@@ -291,6 +330,7 @@ export async function catalogAnswer(deps: ScreenDependencies): Promise<ScreenAns
       native: row.native,
       stateDirectory: row.stateDirectory,
       withdrawn: row.withdrawn,
+      needs,
       installable,
       reasons: reasons.map(({ rule, sentence }) => ({ rule, sentence: withoutPaths(sentence, mode.config) })),
       inSet: same === undefined ? null : same.version === version ? "same" : "other-version",
@@ -302,14 +342,26 @@ export async function catalogAnswer(deps: ScreenDependencies): Promise<ScreenAns
     const missing = read.report.rows.some((row) => row.name === name) ? "version" : "name";
     return [{ name, version, missing }];
   });
-  return { status: 200, body: { catalog: read.report.catalog, readAt: read.readAt, rows, unlisted } };
+  const { catalog, date, from } = read.report;
+  // The one place where a catalog meets this server's clock: a signature is held against the time of its log.
+  const isOld = date !== null && deps.now().getTime() - Date.parse(date) > CATALOG_OLD_MS;
+  return {
+    status: 200,
+    body: {
+      catalog: { ...catalog, date, from, problem: problemOf(read, mode.config), isOld },
+      readAt: read.readAt,
+      rows,
+      packages: fittingVersions(read.report.rows),
+      unlisted,
+    },
+  };
 }
 
 /** The engines of `name@version`: the newest catalog's row, else what this replica's operator directory serves. */
 function packageEngines(
   name: string,
   version: string,
-  catalog: CatalogRead & { ok: true },
+  catalog: KnownCatalogRead,
   deps: ScreenDependencies,
 ): readonly string[] | null {
   const row = catalog.report.rows.find((found) => found.name === name && found.version === version);
@@ -333,7 +385,7 @@ function bundledVersions(deps: Pick<ScreenDependencies, "packageStates">): Reado
 /** The removal warning of `candidate`, null for any other action and for a package of `bundledNames`. */
 async function removalOf(
   candidate: Candidate,
-  catalog: CatalogRead & { ok: true },
+  catalog: KnownCatalogRead,
   store: ProviderSetStore,
   bundledNames: ReadonlySet<string>,
   deps: ScreenDependencies,
@@ -394,20 +446,6 @@ async function revertSet(
   return storedSet(row);
 }
 
-/**
- * The catalog the store keeps, for a plan whose packages are none of the newest catalog's, when the registry did not
- * answer with `newest`; null for an install, which takes a row of the newest one, and without a kept catalog.
- */
-async function catalogInItsPlace(
-  newest: CatalogRead & { ok: false },
-  request: PlanRequest,
-  config: ProviderInstallConfig,
-  deps: ScreenDependencies,
-) {
-  const isUnanswered = newest.reason === "catalog-registry-failed" || newest.reason === "catalog-timeout";
-  return request.action !== "install" && isUnanswered ? readKeptCatalog(config, deps) : null;
-}
-
 /** POST /api/admin/providers/plans; see the module's docblock. */
 export async function planAnswer(
   body: unknown,
@@ -431,10 +469,12 @@ export async function planAnswer(
   if (revertTo !== null && "status" in revertTo) return revertTo;
   const unrunnable = installerRefusal(mode.config, deps);
   if (unrunnable !== null) return unrunnable;
-  const newest = await readCatalog(mode.config, deps);
-  const kept = newest.ok ? null : await catalogInItsPlace(newest, request, mode.config, deps);
-  const catalog = kept ?? newest;
+  const catalog = await readCatalog(mode.config, deps);
   if (!catalog.ok) return catalogFailure(catalog, mode.config);
+  // What is to be installed is downloaded; a removal and a revert take packages the store keeps.
+  if (catalog.failure !== null && request.action === "install") {
+    return catalogFailure(catalog.failure, mode.config);
+  }
   const bundledNames = new Set(bundledVersions(deps).keys());
   const isInstalled = ({ name }: ProviderSetPackage) => !bundledNames.has(name);
   const input: CandidateInput = {
@@ -539,7 +579,14 @@ export async function planAnswer(
       claims,
       restartCost: cost,
       removal,
-      catalogKept: kept !== null,
+      catalogKept:
+        catalog.failure === null
+          ? null
+          : {
+              ...catalog.failure.problem,
+              version: catalog.report.catalog.version,
+              date: catalog.report.date,
+            },
     },
   };
 }

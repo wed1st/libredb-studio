@@ -44,6 +44,7 @@ const READERS: Readonly<Record<string, { readonly reason: string; readonly files
       "src/lib/provider-install/catalog.ts",
       "src/lib/provider-install/engines-answer-types.ts",
       "src/lib/provider-install/engines-view.ts",
+      "src/lib/provider-install/needs.ts",
       "src/lib/provider-install/pack.ts",
       "src/lib/provider-install/set.ts",
       "src/lib/storage/kept-packages.ts",

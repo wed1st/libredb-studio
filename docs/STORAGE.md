@@ -561,7 +561,7 @@ A Studio that does not know `provider_packages` neither reads nor changes it and
 
 #### The kept packages
 
-A row of `provider_packages` holds the published archive in Base64, the `sha512` the set names it by, the engines its manifest declares with the products they work with, and, for the catalog, the attestations document that proves it.
+A row of `provider_packages` holds the published archive in Base64, the `sha512` the set names it by, the engines its manifest declares with the products they work with, and, for a catalog without a signature of its own, the attestations document that proves it (`proof`, null for every other row).
 Studio writes the packages of a plan in the transaction that writes the plan, and what a start downloaded after that start.
 A row that is missing or changed is downloaded and written again at the next start; until the registry answers, that start serves the packages Studio ships.
 

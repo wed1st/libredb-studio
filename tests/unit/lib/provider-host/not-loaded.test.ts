@@ -12,7 +12,8 @@ import {
   recordNotLoaded,
   RULE_KINDS,
 } from "@/lib/provider-host/not-loaded";
-import { REFUSED_CLAUSES, whyAndHelp } from "@/lib/provider-host/not-loaded-sentences";
+import { catalogProblemSentence, REFUSED_CLAUSES, whyAndHelp } from "@/lib/provider-host/not-loaded-sentences";
+import { UNKNOWN_FORM_SENTENCE } from "@/lib/provider-install/screen-sentences";
 import { PROVIDER_REFUSAL_CODES } from "@/lib/provider-host/provider-refusals";
 import { notLoadedTypeSentence, waitingTypeSentence } from "@/lib/db/type-id-sentences";
 
@@ -105,6 +106,18 @@ describe("what an administrator reads", () => {
       "Look for a newer catalog below, then restart Studio.",
     ],
     [pkg("newer-studio"), "It needs a newer Studio than this one.", "Update Studio, or install an older version."],
+    // The installer's sentence names the Studio it needs, where the catalog says which.
+    [
+      { ...pkg("newer-studio"), rule: "install-needs-newer-studio", sentence: "0.2.10 needs LibreDB Studio 2.11.0." },
+      "0.2.10 needs LibreDB Studio 2.11.0.",
+      "Update Studio, or install an older version.",
+    ],
+    // No version fits a catalog whose needs this Studio cannot read, so an older one helps no more than this one.
+    [
+      { ...pkg("newer-studio"), rule: "install-needs-newer-studio", sentence: UNKNOWN_FORM_SENTENCE },
+      "This provider catalog says what a version needs in a form this Studio does not know.",
+      "Update Studio.",
+    ],
     [
       pkg("permissions-row", { about: { rowVersion: "1.1.0" } }),
       "The permissions file of this server speaks of version 1.1.0, and this is 1.2.0.",
@@ -139,6 +152,19 @@ describe("what an administrator reads", () => {
   ])("%#", (found, why, helps) => {
     expect(whyAndHelp(found)).toEqual({ why, helps });
   });
+});
+
+test("what a registry did in place of giving its catalog is said as it happened", () => {
+  const registry = "npm.example.com:8443";
+  expect([
+    catalogProblemSentence({ registry, kind: "no-answer", answer: null }),
+    catalogProblemSentence({ registry, kind: "answered", answer: "HTTP 500" }),
+    catalogProblemSentence({ registry, kind: "refused", answer: null }),
+  ]).toEqual([
+    "npm.example.com:8443 did not answer.",
+    "npm.example.com:8443 did not give its catalog (HTTP 500).",
+    "This Studio does not accept the provider catalog of npm.example.com:8443.",
+  ]);
 });
 
 test("what everybody reads names the engine alone", () => {

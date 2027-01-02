@@ -238,8 +238,19 @@ It reads only `@libredb/provider-*` packages from `https://registry.npmjs.org`, 
 - exactly one SLSA v1 provenance, verified against the pinned Sigstore trusted root, names the plugins repository's `release.yml` on `refs/heads/main` and the same digest;
 - the registry names GitHub as the version's trusted publisher.
 
-The catalog package, `@libredb/provider-catalog`, is checked the same way at the version the set pins and at the registry's newest, and every set package must have a row in the pinned catalog with the same integrity that neither catalog withdraws.
+The catalog package, `@libredb/provider-catalog`, is checked at the version the set pins and at the registry's newest: by its sha512, the registry's signature and its trusted publisher as above, and by its own signature in place of the provenance.
+Its file `catalog.sigstore.json` is a Sigstore bundle over every other file of the package, made by the same `release.yml` on `refs/heads/main`, so a catalog proves itself wherever its bytes came from.
+A signature that is there and fails refuses the catalog as `install-catalog-signature`, whatever npm's provenance says.
+The catalogs of sequence 74 and older have no signature and are proven by their provenance; a later one without it is refused.
+Every set package must have a row in the pinned catalog with the same integrity that neither catalog withdraws.
 A pinned catalog older than the registry's newest is accepted; one whose sequence is above the newest is refused as a rollback.
+
+Studio also comes with a provider catalog, the version the root `package.json` pins, as part of the installer's module, and trusts it as it trusts that code; the tests prove its signature.
+Of that one, the one in a pack and the registry's, the one with the highest sequence counts ([`newest-catalog.ts`](../src/lib/provider-install/newest-catalog.ts)), so a registry or a store that answers an older one changes nothing.
+
+The catalog's file `needs.json` states which provider SDK a version needs and which Studio release has it ([`needs.ts`](../src/lib/provider-install/needs.ts)).
+A version that needs a newer Studio than this one is refused as `install-needs-newer-studio`, with the sentence "0.2.10 needs LibreDB Studio 2.11.0 or newer. This is 2.10.0." for a version 0.2.10.
+What a package's row alone refuses, this rule and a withdrawal among it, is refused before the package is downloaded.
 
 Each package is then refused, by a named rule, when its own files state dependencies or lifecycle scripts, another contract than `0.1`, a native addon or a state directory, when a bundled package of another name serves one of its engine ids, when its tarball is over 8 MiB or unpacks past 32 MiB or holds anything but plain files and directories under `package/`, and when its version is below the one `--previous` holds without `"downgrade": true` ([`package-rules.ts`](../src/lib/provider-install/package-rules.ts)).
 A package of the set whose name the bundled directory holds is part of this Studio, so Studio's own copy is used, at the version and with the grants it ships with.
@@ -252,7 +263,7 @@ No package code runs until every check passed: the installer extracts the packag
 The child is killed after 30 seconds (`install-admission-timeout`), and a staging directory it changed in any way is refused (`install-admission-tampered`).
 Without `--grants` the lock holds no grant, so each package runs with every claim at its restrictive value.
 
-Exit codes: 0 written, printing the set's digest, `--out` and one line per package installed; 1 refused, every refusal printed as `<rule>: <package or path>: <reason>` and nothing written to `--out`; 2 a command line it cannot read, a report or `--keep` file that exists or whose parent is not a directory this user may write, one of the two at `--out`, inside it or at the path of the other, a set, trusted root or `--from` file it cannot read, a trusted root file that is not a Sigstore trusted root, or no bundled providers directory named; 3 a registry read failed, the URL named, with no retry and nothing written to `--out`, also when a pack was refused before.
+Exit codes: 0 written, printing the set's digest, `--out` and one line per package installed; 1 refused, every refusal printed as `<rule>: <package or path>: <reason>` and nothing written to `--out`; 2 a command line it cannot read, a report or `--keep` file that exists or whose parent is not a directory this user may write, one of the two at `--out`, inside it or at the path of the other, a set, trusted root or `--from` file it cannot read, a trusted root file that is not a Sigstore trusted root, or no bundled providers directory named; 3 a registry read failed, never with `--each`, the URL named, with no retry and nothing written to `--out`, also when a pack was refused before.
 Without a pack (below) a run that has a package to install needs the registry, so an image that installs at start then fails to start while the registry is unreachable; installing at image build time, or once into a volume, needs no registry at start.
 Measured on 2026-12-14 under Node.js 24.24, with a bundled directory holding none of the set, the installer's peak resident memory was 152 MiB for 2 packages, 188 MiB for 10 and 248 MiB for 38, and its child admission's stayed below it in each run.
 
@@ -264,12 +275,13 @@ Left out is a package that:
 
 - a rule above refuses, or a withdrawal names;
 - the registry does not give, whether it answered with an error or not at all, in which case it is not asked again in that run;
+- no catalog the run knows lists;
 - a row of the grants file does not fit;
 - the child admission refuses, or that breaks it: the child says which package it is about to import, and one that takes longer than 3 seconds or ends the child is named by it.
 
 After a package broke the child, the others are admitted again without it, so every package that is written passed in the last run; one that this run refused was still beside them.
 A third or later run begins only within 8 seconds of the first; after that the set is refused as a whole (`install-admission-unfinished`).
-Refused as a whole, as without the flag, are also a set or a grants file that cannot be read, a run whose pack holds no proven catalog while the registry names no newest one or one this Studio cannot use, a refused `--out` and a staging directory the child changed.
+Refused as a whole, as without the flag, are also a set or a grants file that cannot be read, a refused `--out` and a staging directory the child changed.
 
 What was left out is named in `providers.missing.json` beside the lock ([`providers-missing.ts`](../src/lib/provider-host/providers-missing.ts)), each package with its rule, its sentence and its engines.
 The file explains and serves nothing: a start reads it to say what is missing, and one it cannot read stops nothing.
@@ -285,30 +297,33 @@ npx @libredb/studio providers install --set /srv/set.json --out /srv/providers -
 npx @libredb/studio providers install --set /srv/set.json --out /srv/providers --from /srv/pack.json --offline
 ```
 
-A pack is JSON of the schema `libredb.provider-pack/1` ([`pack.ts`](../src/lib/provider-install/pack.ts)): `catalog`, the catalog package with its `version`, `integrity`, `archive` (the npm tarball in Base64) and `proof` (npm's attestations document of that version), and `packages`, each with its `name`, `version`, `integrity` and `archive`, sorted by name.
+A pack is JSON of the schema `libredb.provider-pack/1` ([`pack.ts`](../src/lib/provider-install/pack.ts)): `catalog`, the catalog package with its `version`, `integrity`, `archive` (the npm tarball in Base64) and `proof` (npm's attestations document of that version, or null for a catalog that proves itself), and `packages`, each with its `name`, `version`, `integrity` and `archive`, sorted by name.
+`catalog` is null where the newest catalog of the run was the one Studio comes with, which another Studio has no proof of.
 Its archives are 32 MiB together at most and the file 48 MiB; a set over that is refused as `install-pack-size`, and a file that is no pack as `install-pack`.
 A pack that cannot be written is refused as `install-pack-write` with the error's code, such as `ENOSPC` for a full disk, and nothing of it is left.
 
 Nothing in a pack is believed.
-Its catalog is proven again, by its sha512 and its provenance, and a package is used only when the sha512 of its archive is the integrity the set pins; every rule above for a package's row, its withdrawal, its files, its contract, its engine ids, its version and its admission is then applied as to a fetched one.
+Its catalog is proven again, by its sha512 and its signature or provenance, and a package is used only when the sha512 of its archive is the integrity the set pins; every rule above for a package's row, its withdrawal, its files, its contract, its engine ids, its version and its admission is then applied as to a fetched one.
 A pack does not hold the registry's signature nor the trusted publisher the registry names, since both are in the package's document on the registry, so an install from a pack does not check these two.
 Where no other source is asked, a withdrawal after the pack was written is not known.
 
 `--from <absolute file>` reads a pack, and the registry for the rest:
 
-- When the pack holds every package of the set and a proven catalog with a row of each, and that catalog is not older than the one the set pins, the run makes no request.
-- Otherwise the registry's newest catalog is read too, the one with the higher sequence judges every package of the set, and only the packages the pack does not hold are fetched, each named on standard output.
-- When the catalog is not proven, the run says why and reads the registry's catalogs as without a pack.
-- With `--each` a proven catalog of the pack judges alone when the registry names no newest one or one this Studio cannot use, and the newer of the two when both are older than the one the set pins; a line says why, so one package the pack does not hold costs no other.
-  Without a proven catalog in the pack such a catalog of the registry still refuses the whole set.
+- When the pack holds every package of the set, and the newest of its catalog and Studio's own has a row of each and is not older than the one the set pins, the run makes no request.
+- Otherwise the registry's newest catalog is read too, the newest of all judges every package of the set, and only the packages the pack does not hold are fetched, each named on standard output.
+- When all of them are older than the one the set pins, or the registry names no newest one or one this Studio cannot use, the run is refused.
+- When the pack's catalog is not proven, the run says why and does not use it; the pack's packages still count.
+- With `--each`, with a pack or without one, the newest catalog known always judges.
+  A line says why where the registry was asked and its catalog does not judge, and where the one that judges is older than the one the set pins.
+  So a run whose pack holds every package makes no request also where the set pins a newer catalog, and a registry that does not answer, is behind or has a catalog this Studio cannot use costs no package but those the pack does not hold.
 
-`--offline`, only beside `--from`, never asks the registry: a catalog that is not proven is refused as `install-pack-catalog`, and a package the pack does not hold as `install-not-kept`.
-A pack's catalog older than the one the set pins is used, and one line names both versions, since a withdrawal in between is not known.
+`--offline`, only beside `--from`, never asks the registry: a package the pack does not hold is refused as `install-not-kept`.
+A catalog older than the one the set pins is used, and one line names both versions, since a withdrawal in between is not known.
 
-`--keep <absolute file>` writes a new pack of the newest proven catalog and every package that no rule refused, when something in it came from the registry; the file must not exist.
+`--keep <absolute file>` writes a new pack of the newest catalog and every package that no rule refused, when something in it came from the registry; the file must not exist.
 It is written before the child admission, and also when a registry read failed, with what was proven until then, so the next run with that file as `--from` asks for the rest alone.
 
-`--registry-seconds <1 to 600>` bounds all registry reads of the run together; once they ran out, the run reports the failed read and its exit code is 3, as for any other.
+`--registry-seconds <1 to 600>` bounds all registry reads of the run together; once they ran out, the run reports the failed read and ends as for any other: with 3, or with `--each` without the packages it did not get.
 The bound is on the reads: the process itself may end later, while a name lookup or a connection still hangs.
 
 ### Trying a set, and the reports
@@ -321,7 +336,7 @@ Its exit codes are the install's, 0 meaning the set would be written.
 With `--each` it states `each` and, where the set was written, holds the refusals of the packages left out.
 Where the registry gave no newest catalog this Studio can use, or the set pins a newer one than the one that judged it, `notNewest` says so, each reason also a line on standard output.
 It holds the set's digest, the pinned and newest catalog versions read, each package with its integrity, engines, unpacked size, native and state directory facts, the engines its lock grants nothing (every claim of each at its restrictive value) and its outcome, every refusal as `rule`, `subject` and `sentence`, and the run's start, length and child admission time ([`report.ts`](../src/lib/provider-install/report.ts) is the schema and its strict reader).
-With `--from` and a proven catalog in the pack, `pinned` and `newest` both name the one catalog that judged the set, the pack's or the registry's newest, which need not be the one the set pins.
+With `--from` or `--each`, `pinned` and `newest` both name the one catalog that judged the set, the newest known, which need not be the one the set pins.
 A package Studio ships has the outcome `bundled` and states `bundledVersion`, the version Studio ships, beside the version the set pins; no other outcome states that member.
 The file must not exist and its parent must be a directory this user may write, checked before anything is fetched.
 The report is written whole into a temporary file beside it and renamed into its place, where it replaces what came to stand there during the run; a report that cannot be written ends the run with the error.
@@ -329,9 +344,12 @@ The report is written whole into a temporary file beside it and renamed into its
 The child admission imports the packages of the set alone.
 A package Studio ships is verified and read there by its manifest, so it holds its name, engine ids, aliases, tab types and schemes against the set's packages as on a server, but one that cannot be imported shows only when a server starts.
 
-`providers catalog --report <absolute file> [--sigstore-trusted-root <absolute file>]` fetches the registry's newest `@libredb/provider-catalog`, verifies it with the installer's four checks, and writes `libredb.provider-catalog-report/1`: each package version's catalog row, and whether this Studio could install it, and if not the rules that would refuse it (`install-bundled-name`, `install-bundled-engine`, `install-native`, `install-state-directory`, `install-withdrawn`, `install-contract`).
+`providers catalog --report <absolute file> [--sigstore-trusted-root <absolute file>]` fetches the registry's newest `@libredb/provider-catalog`, verifies it as an install does, and writes `libredb.provider-catalog-report/1`: each package version's catalog row, and whether this Studio could install it, and if not the rules that would refuse it (`install-bundled-name`, `install-bundled-engine`, `install-native`, `install-state-directory`, `install-withdrawn`, `install-contract`, `install-needs-newer-studio`).
+The report also says where the catalog came from (`from`: `registry`, `kept` for one from a pack, or `studio`), when it was signed (`date`), this Studio's version (`studio`) and, for each version, the Studio it needs (`needs`).
+It lists the newest catalog known, so when the registry does not answer or its catalog is refused, it still lists the pack's or Studio's own beside the refusals, and the exit code is that of the failure.
 It runs on the same channels as `providers install` (`npx @libredb/studio providers catalog`, the image's `libredb-studio providers catalog`, `bun run providers:catalog --` in a checkout); exit 0 read, 1 the catalog refused, or read and its pack not written, 2 usage, 3 a registry read failed.
-It takes `--from`, `--offline`, `--keep` and `--registry-seconds` as `providers install` does, reports the newer of the pack's proven catalog and the registry's, and writes a pack that holds the catalog alone.
+It takes `--from`, `--offline`, `--keep` and `--registry-seconds` as `providers install` does, and writes a pack that holds the catalog alone.
+With `--offline` a pack's catalog that is not proven is refused as `install-pack-catalog`.
 
 Measured on 2027-01-02 under Node.js 24.24, three trials of each set with the built module (`dist/providers-install.mjs`) against catalog 1.73.0, first from the public registry and then from the pack a run with `--keep` wrote, with `--offline`, each run under `/usr/bin/time`, on 2 CPUs and with the process limited to 1 GiB of memory, by which Node.js sizes its heap; without a limit the ten packages peak at about 260 to 320 MiB.
 The sets were one package (`postgres`), and the first 2 and 10 installable packages of Studio's own by name (`activemq` to `couchbase`); the bundled directory held every other package this Studio ships.
@@ -362,20 +380,20 @@ On Kubernetes the chart's `providers.screen` writes these variables and refuses 
 After the host core and before admission, the server reads the newest version of the provider set from its store: with the installer on, and otherwise where neither `LIBREDB_ENABLED_PROVIDERS` nor `GOVERNANCE_SOURCE` is set.
 In store mode it then installs that version from the packages the store keeps ([STORAGE.md](STORAGE.md#the-kept-packages)).
 A start whose packages are all kept sends no request, so a restart, a recreated container and a new replica serve the set while npm is unreachable.
-Only a package that is not kept whole, or a catalog that cannot be proven, is asked for at the registry, or at the mirror the proxy and CA variables lead to, and is kept afterwards; the log names it.
-Where the catalog has no row, or one the installer cannot be handed, every package of the set is downloaded again.
+Studio's own catalog judges the kept packages where the kept catalog is damaged, missing or older, so that start sends no request either.
+A withdrawal that only the kept catalog had is then not known, so the log names at warn a kept catalog that is changed, one newer than Studio's own that cannot be used, and packages that are kept without a catalog.
+Only a package that is not kept whole, or one that no known catalog lists, is asked for at the registry, or at the mirror the proxy and CA variables lead to, and is kept afterwards; the log names it.
 That is the case at the first start after an upgrade from a Studio that kept no packages.
 A store that fails while the packages are read or written, or does not answer within 10 seconds, does not stop the install: the start downloads what it needs, and the log says what follows.
 Each replica has its own directory, `LIBREDB_PROVIDER_INSTALL_DIR/<host name>/`, so replicas that share a volume never touch each other's, and a boot first removes everything in it, each entry named in the log.
 In it each process makes one of its own with a random name, once it has something to install, and removes it when it ends.
 A process that is killed leaves it there until the next start under the same host name.
 No set an earlier boot left is adopted, even of the same digest: package code runs as the server's user in the installer's child admission and could have rewritten it, so only the directory this boot's installer wrote is trusted.
-The installer proves each kept package again: the catalog by its attestations, every other by the integrity the set pins.
-Where the registry was asked and names no newest catalog this Studio can use, the kept catalog judges the set, and where the set pins a newer one than both, the newer of the two does.
-The log then gives the reason at warn, since a withdrawal may not be known.
+The installer proves each kept package again: the catalog by its signature, or by its attestations where it is older than that, and every other by the integrity the set pins.
+Where the registry was asked and names no newest catalog this Studio can use, or the set pins a newer one than all that are known, the log gives the reason at warn, since a withdrawal may not be known.
 The installer is handed the packages of a version that holds a choice, without the choice, and no package to install starts no installer.
-The installer runs as a child process, never imported, into `set-<digest>` with `--owned-out`, `--each`, `--keep`, `--registry-seconds` and `--report`, with `--from` when the store keeps a catalog the installer can be handed, and with `--grants` when a grants file is set.
-The registry has 10 seconds where the store keeps such a catalog, and 100 where it does not.
+The installer runs as a child process, never imported, into `set-<digest>` with `--owned-out`, `--each`, `--keep`, `--registry-seconds` and `--report`, with `--from` when the store keeps anything of the set, and with `--grants` when a grants file is set.
+The registry has 10 seconds where the store keeps anything of the set, and 100 where it keeps nothing.
 The server goes on as soon as the installer's report is written, and ends the child's process group if it still runs, as it does while a name lookup without an answer holds it.
 The child gets its own environment: `PATH`, `NODE_EXTRA_CA_CERTS`, `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`, their lowercase spellings and `NODE_USE_ENV_PROXY` when set, the server's bundled providers directory and a `TMPDIR`; never `JWT_SECRET`, the storage key or a database URL, since its child admission runs package code.
 The set directory is adopted as the operator providers directory, and admission reads it as it reads any operator directory.
@@ -403,7 +421,7 @@ The rollout says how many packages the replica is without, and `GET /api/ready` 
 A connection of its engine stays saved and answers 503 `PROVIDER_UNAVAILABLE`: the person who opens it reads that the provider package was not loaded and that an administrator finds the reason under Admin, Engines.
 Nothing is tried again while the server runs: the next start tries the whole set, and brings the package back where the cause is gone.
 
-Some causes concern the set as a whole: a set or a grants file that cannot be read, no proven catalog in the store while the registry names no newest one or one this Studio cannot use, packages that break the child admission again and again, a directory the child changed.
+Some causes concern the set as a whole: a set or a grants file that cannot be read, packages that break the child admission again and again, a directory the child changed.
 A boot that cannot install the desired set for one of them does not stop: it is the explicit state `install-failed`, logged at error with the failed digest and each rule and sentence, and the replica serves the bundled packages alone.
 The rules are the installer's own, plus `install-timeout`, `install-report-missing`, `install-report-mismatch`, `install-store-unreadable`, the stored set's reader's (`set-digest` and the set rules) and `install-directory-refused` for an installed set whose lock admission refuses as a whole.
 No boot retries; the next boot, or a revert from the screen, does.
@@ -419,7 +437,7 @@ A replica killed without its shutdown (a lost node, `SIGKILL`, an out-of-memory 
 Every copy on one store needs the same installer setting: one without the installer follows no set that holds packages alone, so beside copies with it the rollout would go on asking for a restart.
 
 The child's heap is bounded at 256 MiB, more than twice the peak measured over the 38 installable packages of catalog 1.1.0.
-Its reads of the registry have 100 seconds together, or 20 for the catalog of the admin screen; a start whose store keeps a catalog gives them 10; after that the run ends as a failed registry read, or goes on without the packages it did not get, and what it had read is kept.
+Its reads of the registry have 100 seconds together, or 20 for the catalog of the admin screen; a start whose store keeps anything of the set gives them 10; after that the run ends as a failed registry read, or goes on without the packages it did not get, and what it had read is kept.
 A run that still goes on after 150 seconds is killed with its process group; its own work grows with the set, and 87 kept packages took it 89 seconds on a tenth of a CPU.
 When a start's run has ended, what its process group still holds is killed too, so a process a package started during the admission does not stay unless the package put it into a group of its own.
 A server that stops while the installer runs kills its process group too.
@@ -467,13 +485,16 @@ The screen is the part Provider packages and Provider set of Admin, Engines: in 
 The catalog route runs the installer's `catalog` command as a child, as the boot runs `install`, and keeps a verified read for five minutes per replica; concurrent readers share one run.
 The newest catalog read is kept in the store and handed to the next read, so no replica shows an older one than another has seen.
 Its report pins the catalog by version, sequence and integrity, and each row says whether this Studio could install it, with the installer's reasons where not.
+The screen names the catalog by the day it was signed and offers the newest version of each package that fits this Studio, with a newer one that needs a newer Studio named beside it.
+A catalog more than 30 days older than the server's clock is called old; nothing else compares a catalog with that clock.
+While the registry does not answer or its catalog is refused, the screen lists the newest other catalog, the kept one or the one Studio came with, and says what the registry did, with the error it answered with where it gave one.
 
 A plan takes the desired set, changes one package, sorts it by name and pins it to the newest verified catalog, removals and reverts too.
 A version below the desired one needs `confirmDowngrade`, and the plan marks that package `downgrade`.
 Over a version that holds a choice the plan keeps it: an installed package is in use, a removed one loses its entry unless Studio ships it, and a plan that leaves no engine in use is refused as `choice-empty`.
 The plans route then tries the set with `install --trial` in a child, in a scratch directory of the replica's own directory that is removed afterwards, with `--grants` when a grants file is set.
 It is handed what the store keeps of the set, as a boot is, and the packages of a trial that passed are written into the store with the plan.
-While npm does not answer, a removal and a revert go on with the catalog the store keeps, and the plan says so; a package withdrawn since then is not known to it.
+While the registry does not answer or its catalog is refused, a removal and a revert go on with the newest other catalog, and the plan says so and names its day; a package withdrawn since then is not known to it.
 An install of anything new needs the registry.
 A plan of the packages the set already holds is refused as `no-change`, unless the store does not keep one of them whole: then it is tried and applied as any other, which writes the package again.
 The screen has no control for that plan, only the route takes it; the next start that reaches the registry repairs the package as well.

@@ -5,11 +5,13 @@
  * - `handKept` writes what the store keeps of a set as a pack (./pack.ts), which the run is handed as `--from`. Nothing
  *   in it is believed: the installer proves the catalog and holds each package against the set's pin. So a row is left
  *   out only where the pack's own reader would refuse it, which would refuse the whole run; the installer then
- *   downloads that package. Without a usable catalog there is no pack.
+ *   downloads that package, and the catalog Studio comes with judges where the kept one is left out.
  * - `keptRows` makes the rows of what a run used, the pack it wrote (`--keep`) with the engines its report states. Each
  *   archive is held against the set's pin again, since package code ran as this user after that pack was written.
- * - A catalog that took the place of the kept one is named in the log: a newer one at info, and otherwise the kept one
- *   at warn, as changed.
+ * - What is not known of the kept catalog is named in the log, at warn: one that is changed, one that did not prove while
+ *   the newest the run knew is older (`nameUnproven`), and at a start the packages that are kept without one. One that did
+ *   not prove while the run knew one as new leaves nothing unknown, and is named only where that one took its place, as
+ *   changed. A newer one that took its place is named at info.
  * - A store that cannot be read or written, or does not answer within `KEPT_STORE_MS`, never ends a run: it is one line
  *   at warn that says what follows, and the packages come from the registry, now or at the next start.
  */
@@ -47,12 +49,10 @@ export type KeptPackageStore = Pick<ProviderSetStore, "readKeptPackages" | "keep
 
 /** What a run is handed of the kept packages. */
 export interface HandedPack {
-  /** The pack, and the file it is in; null where the store keeps no catalog or none that can be used. */
+  /** The pack, and the file it is in; null where the store keeps nothing that can be used. */
   readonly pack: { readonly content: ProviderPack; readonly file: string } | null;
   /** The version of the catalog the store holds, which any other replaces when this one was not proven. */
   readonly heldCatalog: string | undefined;
-  /** When the catalog the store holds was kept, ISO-8601 UTC. */
-  readonly catalogKeptAt: string | undefined;
   /** The packages the store has a row of, by name: whether its archive is the one the set pins, and its engines. */
   readonly rows: ReadonlyMap<string, KeptRow>;
 }
@@ -66,7 +66,6 @@ interface KeptRow {
 const NOTHING_HANDED: HandedPack = {
   pack: null,
   heldCatalog: undefined,
-  catalogKeptAt: undefined,
   rows: new Map(),
 };
 
@@ -104,7 +103,8 @@ export function notKept(
 
 /**
  * Writes the kept packages of `wanted` and the kept catalog as a pack into `scratch`; see the module's docblock. One that
- * is changed is named at warn, and one without a row only where the set `isApplied`, since a planned set has new ones.
+ * is changed is named at warn, and a package or the catalog without a row only where the set `isApplied`, since a planned
+ * set has new ones.
  */
 export async function handKept(
   store: () => Promise<KeptPackageStore>,
@@ -132,7 +132,6 @@ export async function handKept(
     known = {
       pack: null,
       heldCatalog: catalog?.version,
-      catalogKeptAt: catalog?.keptAt,
       rows: new Map(
         wanted.flatMap((pkg): (readonly [string, KeptRow])[] => {
           const row = keptRow(pkg);
@@ -142,12 +141,21 @@ export async function handKept(
         }),
       ),
     };
-    const content = packOf(catalog, held);
-    const named = [
-      ...(content === null ? [catalog === undefined ? CATALOG_PACKAGE : packageId(catalog)] : []),
-      ...missing.map(packageId),
-    ];
-    if (named.length > 0) warnChanged(named);
+    const usable = catalog === undefined ? null : usableCatalog(catalog);
+    const content = usablePack(usable, held);
+    if (missing.length > 0) warnChanged(missing.map(packageId));
+    if (catalog === undefined && isApplied) {
+      logger.warn(
+        "No provider catalog is kept with the provider packages, so a withdrawal since this Studio was built may not be known",
+        { route: ROUTE },
+      );
+    }
+    if (catalog !== undefined && (content?.catalog ?? null) === null) {
+      logger.warn("The kept provider catalog is changed, so it is not used", {
+        route: ROUTE,
+        catalog: packageId(catalog),
+      });
+    }
     if (content === null) return known;
     const file = path.join(/* turbopackIgnore: true */ scratch, "pack.json");
     fs.writeFileSync(file, packText(content));
@@ -161,12 +169,12 @@ export async function handKept(
   }
 }
 
-/** The pack of the kept `catalog` and `packages`, or null without a catalog a pack can have. */
-function packOf(catalog: KeptPackage | undefined, packages: readonly PackPackage[]): ProviderPack | null {
-  const proof = decodeJson(Buffer.from(catalog?.proof ?? ""));
-  if (catalog === undefined || proof === undefined) return null;
-  const { version, integrity, archive } = catalog;
-  return usablePack({ version, integrity, archive, proof: proof.value }, packages);
+/** The kept catalog as a pack holds it, or null for one that is changed: another archive, or a proof that is no JSON. */
+function usableCatalog({ version, integrity, archive, proof }: KeptPackage): PackCatalog | null {
+  // A catalog that proves itself has no document beside it.
+  const document = proof === null ? { value: null } : decodeJson(Buffer.from(proof));
+  if (document === undefined || !isArchiveOf(archive, integrity)) return null;
+  return { version, integrity, archive, proof: document.value };
 }
 
 /** The pack a run wrote to `file`, or null when it wrote none, since all it used was handed to it. */
@@ -181,10 +189,12 @@ export function packKept(file: string): ProviderPack | null {
   return pack;
 }
 
-/** The row of `pack`'s catalog. */
-export function catalogRow({ catalog }: ProviderPack, keptAt: string): KeptPackage {
-  const { version, integrity, archive, proof } = catalog;
-  return { name: CATALOG_PACKAGE, version, integrity, archive, proof: JSON.stringify(proof), engines: "[]", keptAt };
+/** The row of `pack`'s catalog, none where it holds no catalog. */
+export function catalogRows({ catalog }: ProviderPack, keptAt: string): KeptPackage[] {
+  if (catalog === null) return [];
+  const { version, integrity, archive } = catalog;
+  const proof = catalog.proof === null ? null : JSON.stringify(catalog.proof);
+  return [{ name: CATALOG_PACKAGE, version, integrity, archive, proof, engines: "[]", keptAt }];
 }
 
 /**
@@ -207,7 +217,7 @@ export function keptRows(
     if (engines === null) return [];
     return [{ name, version, integrity: pin.integrity, archive, proof: null, engines, keptAt }];
   });
-  return [catalogRow(pack, keptAt), ...packages];
+  return [...catalogRows(pack, keptAt), ...packages];
 }
 
 /** What came of the pack a run wrote: none was written, its rows are in the store, or the store did not take them. */
@@ -226,7 +236,8 @@ export async function keepUsed(
   try {
     const pack = packKept(file);
     if (pack === null) return "nothing";
-    if (given.pack !== null) nameCatalog(given.pack.content.catalog, pack.catalog);
+    const handed = given.pack?.content.catalog ?? null;
+    if (handed !== null && pack.catalog !== null) nameCatalog(handed, pack.catalog);
     const rows = rowsOf(pack);
     await within(
       store().then((kept) => kept.keepPackages(rows, given.heldCatalog)),
@@ -242,18 +253,37 @@ export async function keepUsed(
   }
 }
 
-/** Names the catalog a run `used` in place of the one `handed` to it: a newer one, or else the one handed, as changed. */
+/** A catalog as log lines name it. */
+const catalogId = ({ version }: { readonly version: string }): string => packageId({ name: CATALOG_PACKAGE, version });
+
+/**
+ * Names at warn the catalog `given` to a run that is newer than `newest`, the newest the run knew: it did not prove then,
+ * or a later Studio kept it in a form this one does not read, and what it withdrew may be known nowhere else.
+ */
+export function nameUnproven(given: HandedPack, newest: { readonly version: string } | null): void {
+  const handed = given.pack?.content.catalog ?? null;
+  if (handed === null || newest === null || compareVersions(handed.version, newest.version) <= 0) return;
+  logger.warn(
+    "The kept provider catalog cannot be used, so an older one is, and a withdrawal in between is not known",
+    { route: ROUTE, catalog: catalogId(handed), used: catalogId(newest) },
+  );
+}
+
+/**
+ * Names the catalog a run `used` in place of the one `handed` to it: a newer one, or the one handed as changed where it
+ * is of the same version. An older one is `nameUnproven`'s.
+ */
 function nameCatalog(handed: PackCatalog, used: PackCatalog): void {
-  const idOf = ({ version }: PackCatalog) => packageId({ name: CATALOG_PACKAGE, version });
-  if (compareVersions(used.version, handed.version) > 0) {
-    const packages = [idOf(used)];
+  const ahead = compareVersions(used.version, handed.version);
+  if (ahead > 0) {
+    const packages = [catalogId(used)];
     logger.info("A newer provider catalog than the kept one was downloaded", { route: ROUTE, packages });
     return;
   }
   const isSame = (["version", "archive", "proof"] as const).every(
     (key) => JSON.stringify(handed[key]) === JSON.stringify(used[key]),
   );
-  if (!isSame) warnChanged([idOf(handed)]);
+  if (ahead === 0 && !isSame) warnChanged([catalogId(handed)]);
 }
 
 /** Says at warn that `packages`, as log lines name them, are not in the store as they were kept. */

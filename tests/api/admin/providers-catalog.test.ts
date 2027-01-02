@@ -71,7 +71,13 @@ describe("GET /api/admin/providers/catalog", () => {
     const res = await GET(request());
     expect(res.status).toBe(200);
     const body = await res.json();
-    expect(body.catalog).toEqual(CATALOG_PIN);
+    expect(body.catalog).toEqual({
+      ...CATALOG_PIN,
+      date: "2026-12-10T08:30:00.000Z",
+      from: "registry",
+      problem: null,
+      isOld: false,
+    });
     expect(body.readAt).toBe("2026-12-15T10:00:00.000Z");
     expect(
       body.rows.map((row: Record<string, unknown>) => [row.name, row.version, row.installable, row.inSet]),
@@ -91,9 +97,76 @@ describe("GET /api/admin/providers/catalog", () => {
       withdrawn: null,
       installable: false,
       reasons: [{ rule: "install-native", sentence: "it carries a native addon" }],
+      needs: null,
       inSet: null,
     });
     expect(body.unlisted).toEqual([]);
+  });
+
+  test("a catalog is old once it is more than thirty days behind this server's clock, and never ahead of it", async () => {
+    const answer = async (date: string | null, now: string) => {
+      forgetScreenRuns();
+      fake.script.catalog = () => ({ report: { ...catalogReport(), date } });
+      fake.clock.now = new Date(now);
+      return (await (await GET(request())).json()).catalog;
+    };
+    const signed = "2026-11-15T10:00:00.000Z";
+    const isOld = async (now: string) => (await answer(signed, now)).isOld;
+    expect(await isOld("2026-12-14T10:00:00.000Z")).toBe(false);
+    expect(await isOld("2026-12-15T10:00:00.000Z")).toBe(false);
+    expect(await isOld("2026-12-15T10:00:00.001Z")).toBe(true);
+    expect(await isOld("2026-12-16T10:00:00.000Z")).toBe(true);
+    expect(await isOld("2025-12-15T10:00:00.000Z")).toBe(false);
+    expect(await answer(null, "2027-12-15T10:00:00.000Z")).toMatchObject({ date: null, isOld: false });
+  });
+
+  test("a registry that does not give its catalog, or whose catalog is refused, leaves the rows of the catalog there is, where it came from and what went wrong", async () => {
+    const registry = "npm.example.com:8443";
+    const unread = { rule: "install-registry", subject: `https://${registry}/@libredb%2Fprovider-catalog` };
+    const ofCatalog = { rule: "install-integrity", subject: "@libredb/provider-catalog@1.3.2" };
+    const cases = [
+      ["kept", "registry-failed", { kind: "answered", answer: "HTTP 503" }, unread, ["the registry answered HTTP 503"]],
+      ["studio", "registry-failed", { kind: "no-answer", answer: null }, unread, ["the connection was reset"]],
+      ["kept", "refused", { kind: "refused", answer: null }, ofCatalog, ["its sha512 is another", "it is not signed"]],
+    ] as const;
+    for (const [from, outcome, did, refused, sentences] of cases) {
+      const problem = { registry, ...did };
+      const refusals = sentences.map((sentence) => ({ ...refused, sentence }));
+      fake.script.catalog = () => ({
+        report: { ...catalogReport(), outcome, from, problem, refusals },
+        run: { code: outcome === "refused" ? 1 : 3 },
+      });
+      // oxlint-disable-next-line no-await-in-loop -- one catalog run at a time.
+      const res = await GET(request());
+      // oxlint-disable-next-line no-await-in-loop -- as above.
+      const body = await res.json();
+      expect([res.status, body.rows.length, body.catalog.from]).toEqual([200, 4, from]);
+      expect(body.catalog.problem).toEqual({ ...problem, sentence: sentences.join("; ") });
+    }
+  });
+
+  test("each package says which version fits this Studio, and the newer one that needs a newer Studio", async () => {
+    const sentence = "0.1.5 needs LibreDB Studio 99.0.0 or newer. This is 2.10.0.";
+    fake.script.catalog = () => {
+      const report = catalogReport();
+      const rows = report.rows as Record<string, unknown>[];
+      const reason = { rule: "install-needs-newer-studio", sentence };
+      rows.push({ ...catalogRow(REDIS, "0.1.5", integrity("T"), [reason]), needs: { studio: "99.0.0" } });
+      return { report };
+    };
+    const body = await (await GET(request())).json();
+    expect(body.rows.map((row: { needs: unknown }) => row.needs)).toEqual([
+      null,
+      null,
+      null,
+      null,
+      { studio: "99.0.0" },
+    ]);
+    expect(body.packages).toEqual([
+      { name: REDIS, fits: "0.1.4", beyond: { version: "0.1.5", sentence } },
+      { name: ACME, fits: "2.0.0", beyond: null },
+      { name: KAFKA, fits: null, beyond: null },
+    ]);
   });
 
   test("a set package whose version or whose name the catalog no longer lists is answered as unlisted, so it can be removed", async () => {

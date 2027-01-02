@@ -4,7 +4,7 @@
  * since a change there is what changes a bundled package's manifest, the grant register's sources, the four modules that read a grant and compute its claim digests (the grant reader, Studio's two
  * digest modules and the SDK's digest module they re-export), the three modules that decide where a grant comes from
  * (the manifest's grant reader, the providers lock's format and boot), the census that holds every bundled package's
- * grants to its own manifest, this test, and the CODEOWNERS file itself, so a change that drops a rule or weakens a
+ * grants to its own manifest, the modules that decide which provider catalog is believed and what it says, this test, and the CODEOWNERS file itself, so a change that drops a rule or weakens a
  * check requests the same review. GitHub does not enforce the file locally, and only requests a review while code owner
  * review is not required, so this test holds it.
  *
@@ -45,6 +45,14 @@ const GRANT_SOURCE_MODULES = [
   "src/lib/provider-host/providers-lock-format.ts",
   "src/lib/provider-host/boot.ts",
   "src/lib/provider-host/composed-admission.ts",
+];
+
+/** The modules that decide which provider catalog is believed and what it says a version needs. */
+const CATALOG_MODULES = [
+  "src/lib/provider-install/verify.ts",
+  "src/lib/provider-install/needs.ts",
+  "src/lib/provider-install/newest-catalog.ts",
+  "scripts/own-studio.mjs",
 ];
 
 /** The tests that hold the claim-bearing rules: the census of every bundled package's grants, and this test. */
@@ -116,6 +124,7 @@ function claimBearingPaths(): string[] {
     ...filesUnder("src/lib/grant-register"),
     ...CLAIM_MODULES,
     ...GRANT_SOURCE_MODULES,
+    ...CATALOG_MODULES,
     ...CLAIM_TESTS,
     CODEOWNERS_FILE,
   ];

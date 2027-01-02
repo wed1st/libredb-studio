@@ -3,20 +3,22 @@
  * provider packages, which the installer takes in place of the registry (`--from`) and writes (`--keep`).
  *
  *     { "schema": "libredb.provider-pack/1",
- *       "catalog": { "version", "integrity", "archive", "proof" },
+ *       "catalog": { "version", "integrity", "archive", "proof" } | null,
  *       "packages": [ { "name", "version", "integrity", "archive" } ] }
  *
  * - `archive` is the canonical Base64 of the tarball as the registry serves it, at most `TARBALL_BYTE_CAP` bytes of it,
  *   all archives of a pack together at most `PACK_ARCHIVES_CAP`. `integrity` is a tarball's sha512 and `version` an exact
  *   version, both in the forms of the provider set.
- * - `proof` is the registry's attestations document of the catalog, any JSON value: the provenance check judges it.
+ * - `catalog` is null where the run that wrote the pack was judged by the catalog Studio comes with.
+ * - `proof` is the registry's attestations document of the catalog, any JSON value: the provenance check judges it. It is
+ *   null for a catalog that proves itself by the signature among its own files.
  * - `packages`: at most `LOCK_ENTRY_CAP` packages, sorted by name in code-unit order, each name once, none of them
  *   being a pack of the catalog alone.
  * - Every object is closed. Every refusal is collected and answered as `install-pack` with its JSON pointer and its
  *   problem, never the value.
  *
  * A pack proves nothing about itself, its `integrity` members included: whoever reads one holds the sha512 computed over
- * an archive against the value it expects, and the catalog's provenance against the same bytes.
+ * an archive against the value it expects, and the catalog's signature or provenance against the same bytes.
  * Pure: it reads no file, fetches nothing and runs nothing.
  */
 import { decodeJson } from "@/lib/provider-host/provider-artifact";
@@ -64,7 +66,7 @@ export interface PackPackage extends PackArchive {
 }
 
 export interface ProviderPack {
-  readonly catalog: PackCatalog;
+  readonly catalog: PackCatalog | null;
   readonly packages: readonly PackPackage[];
 }
 
@@ -121,7 +123,8 @@ function readArchive(object: Record<string, unknown>, pointer: string, refusals:
   return { version, integrity, archive: refusals.string(object, "archive", pointer, isCanonicalBase64) };
 }
 
-function readCatalog(value: unknown, refusals: Refusals): PackCatalog | undefined {
+function readCatalog(value: unknown, refusals: Refusals): PackCatalog | null | undefined {
+  if (value === null) return null;
   const object = refusals.object(value, CATALOG_KEYS, "/catalog");
   return object && { ...readArchive(object, "/catalog", refusals), proof: object.proof };
 }
@@ -146,7 +149,8 @@ function readPackages(value: unknown, refusals: Refusals): PackPackage[] | undef
 
 /** The bytes of all archives of `pack` together, which `PACK_ARCHIVES_CAP` bounds. */
 export function packArchiveBytes(pack: ProviderPack): number {
-  return [pack.catalog, ...pack.packages].reduce((total, { archive }) => total + byteLength(archive), 0);
+  const catalog = pack.catalog === null ? [] : [pack.catalog];
+  return [...catalog, ...pack.packages].reduce((total, { archive }) => total + byteLength(archive), 0);
 }
 
 /** The pack in `bytes`, UTF-8 JSON without a byte order mark; or every refusal of it, in document order. */
@@ -172,16 +176,18 @@ export function readPack(bytes: Uint8Array): ProviderPack | PackRefusal[] {
 }
 
 /**
- * The pack of `catalog` and `packages`, each of which is known to be the archive a set pins, or null where the reader
- * would refuse it: for a catalog it does not take, for archives over their cap, or for a file over its own, which a
- * catalog's proof can make it.
+ * The pack of `catalog` and `packages`, each of which is known to be the archive a set pins. It holds no catalog where
+ * there is none, or where the reader would refuse it or the file it is in, which a catalog's proof can make too large.
+ * It is null where that leaves nothing, or for archives over their cap.
  */
-export function usablePack(catalog: PackCatalog, packages: readonly PackPackage[]): ProviderPack | null {
+export function usablePack(catalog: PackCatalog | null, packages: readonly PackPackage[]): ProviderPack | null {
   const refusals = new Refusals();
   readCatalog(catalog, refusals);
-  const pack = { catalog, packages };
-  if (refusals.list.length > 0 || packArchiveBytes(pack) > PACK_ARCHIVES_CAP) return null;
-  return Buffer.byteLength(packText(pack)) <= PACK_FILE_CAP ? pack : null;
+  const whole = { catalog, packages };
+  const isReadable = refusals.list.length === 0 && Buffer.byteLength(packText(whole)) <= PACK_FILE_CAP;
+  const pack = isReadable ? whole : { catalog: null, packages };
+  if (pack.catalog === null && packages.length === 0) return null;
+  return packArchiveBytes(pack) <= PACK_ARCHIVES_CAP ? pack : null;
 }
 
 /** The text of the file that holds `pack`: one line, since most of it is archives. */

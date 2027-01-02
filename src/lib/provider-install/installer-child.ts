@@ -37,9 +37,9 @@
  * catalog 1.1.0 the installer's heap peaked at 76 MiB used and 105 MiB committed and a run took at most 33.0 s, so the
  * heap is bounded at 256 MiB, more than twice the peak. The deadline is 150 s and only ends a run that hangs: the
  * callers give the registry 100 s of it at most (`--registry-seconds`), and an admission that hangs is killed after 30 s.
- * A start whose store keeps a catalog gives the registry 10 s (`START_REGISTRY_SECONDS`), since every package but one the
- * store has lost is at hand. Its deadline is the same: what it proves and admits is its own work, and a healthy start of
- * 87 packages on a tenth of a CPU takes 89 s.
+ * A start whose store keeps anything of the set gives the registry 10 s (`START_REGISTRY_SECONDS`), since what a start read
+ * is kept for the next one. Its deadline is the same: what it proves and admits is its own work, and a healthy start of 87
+ * packages on a tenth of a CPU takes 89 s.
  */
 import { type ChildProcess, type ChildProcessByStdio, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";

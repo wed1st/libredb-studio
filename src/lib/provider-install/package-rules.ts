@@ -16,6 +16,7 @@
  *   served from outside the distribution is never given a state directory (src/lib/db/claim-grants.ts).
  * - `install-not-in-catalog`: no row in the pinned catalog for the version, a row of another integrity, or a row whose
  *   engines are not the manifest's.
+ * - `install-needs-newer-studio`: what the catalog says the version needs, this Studio does not have (./needs.ts).
  * - `install-withdrawn`: a row withdrawn in the pinned catalog or in the newest one.
  * - `install-bundled-name`, `install-bundled-engine`: a name or an engine id the bundled lock holds. The name is a
  *   reason of a catalog row alone: the installer leaves a set package of a bundled name out before it judges any.
@@ -279,31 +280,36 @@ export function catalogRefusals(
 }
 
 /**
- * The refusals of a package's own facts against its catalog row: the row must state the manifest's engines, and a row
- * stating a native addon or a state directory is refused under that rule.
+ * The refusal of a package whose manifest serves other engines than its catalog row states, or null.
  * @param id the package version
- * @param facts what its files state
+ * @param engines the engine ids its manifest states
  * @param row its row in the pinned catalog
  * @param catalogVersion the pinned catalog's version
  */
-export function rowRefusals(
+export function engineRefusal(
   id: InstallPackage,
-  facts: PackageFacts,
+  engines: readonly string[],
   row: CatalogRow,
   catalogVersion: string,
-): InstallRefusal[] {
-  const refusals: InstallRefusal[] = [];
+): InstallRefusal | null {
   const stated = [...row.engines].sort();
-  const served = [...facts.engines].sort();
-  if (stated.join(",") !== served.join(",")) {
-    refusals.push(
-      refusal(
-        "install-not-in-catalog",
-        id,
-        `${catalogName(catalogVersion)} states the engines ${stated.join(", ")}, and the manifest serves ${served.join(", ")}`,
-      ),
-    );
-  }
+  const served = [...engines].sort();
+  if (stated.join(",") === served.join(",")) return null;
+  return refusal(
+    "install-not-in-catalog",
+    id,
+    `${catalogName(catalogVersion)} states the engines ${stated.join(", ")}, and the manifest serves ${served.join(", ")}`,
+  );
+}
+
+/**
+ * The refusals of a catalog row that states a native addon or a state directory, known before the package is read.
+ * @param id the package version
+ * @param row its row in the pinned catalog
+ * @param catalogVersion the pinned catalog's version
+ */
+export function rowRefusals(id: InstallPackage, row: CatalogRow, catalogVersion: string): InstallRefusal[] {
+  const refusals: InstallRefusal[] = [];
   if (row.native) {
     refusals.push(
       refusal("install-native", id, `${catalogName(catalogVersion)} states a native addon for this version`),

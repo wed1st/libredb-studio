@@ -15,11 +15,14 @@
  *    the bundled lock holds is not used, and one line names it. With no package left to install steps 2 and 3 are left
  *    out, so nothing is read from the registry, and the directory written holds a lock of no entries;
  * 2. fetches the catalog package `@libredb/provider-catalog` at the version the set pins and at the registry's newest
- *    (`dist-tags.latest`), verifies each exactly as a provider package, and reads each `catalog.json` strictly
- *    (src/lib/provider-install/catalog.ts); a pinned catalog whose sequence is above the newest one's is a rollback;
- * 3. for each package to install: its packument, its tarball into memory under the size cap and, when the packument lists one,
- *    its attestations document; the four checks of src/lib/provider-install/verify.ts; its catalog row in the pinned
- *    catalog and its withdrawal in either; then, once the four checks passed, its own files read by the strict tar
+ *    (`dist-tags.latest`), verifies each as a provider package but for its origin, which the signature among its own
+ *    files proves (`install-catalog-signature`) and npm's provenance for a catalog older than that signature, and reads
+ *    `catalog.json` and `needs.json` of each strictly (src/lib/provider-install/catalog.ts, ./needs.ts); a pinned catalog
+ *    whose sequence is above that of every other is a rollback;
+ * 3. for each package to install: its catalog row in the pinned catalog, its withdrawal in either and the Studio the
+ *    newest one says it needs. What the row alone refuses is not downloaded. Otherwise its packument, its tarball into
+ *    memory under the size cap and, when the packument lists one, its attestations document; the four checks of
+ *    src/lib/provider-install/verify.ts; then, once they passed, its own files read by the strict tar
  *    reader and judged by the package rules (src/lib/provider-install/package-rules.ts), against its catalog row, the
  *    bundled lock and the replaced directory's lock;
  *    With `--keep` the catalog and every package that passed are then written as a pack, before any package code runs;
@@ -38,20 +41,23 @@
  * 8. syncs every file and directory and renames the staging directory to `--out`. With `--owned-out` nothing is synced:
  *    a run that uses such a directory makes it anew, so a power cut costs nothing.
  *
- * `--from <pack>` puts a file in the registry's place, for what it holds. Nothing in it is believed. Its catalog is
- * proven by its sha512 and by the attestations document beside it, as a fetched one is, and a package is held when the
- * sha512 of its archive is the integrity the set pins. A package needs no more: a catalog that is proven states that
- * integrity. What a pack does not hold is the registry's own signature and the trusted publisher, which are in the
- * packument; every rule of step 3 but these two is judged for a held package as for a fetched one. A pack that holds
- * every package and a proven catalog with a row of each, not older than the one the set pins, makes no request.
- * Otherwise the registry's newest catalog is read beside the pack's, the one of the higher sequence judges the whole
- * set, and only the packages the pack does not hold are fetched. Of a pack without a proven catalog the packages still
- * count, and the catalogs are read as in step 2. With `--offline` the registry is never asked, a pack's catalog older
- * than the pin is named, and what the pack does not give is refused: `install-pack-catalog` and `install-not-kept`. A
- * file that is no pack is `install-pack`.
+ * Studio comes with a provider catalog (`InstallChannel.own`, scripts/own-studio.mjs), which is trusted as this code is.
+ * Of it, a pack's and the registry's the newest counts, wherever it came from (src/lib/provider-install/newest-catalog.ts).
  *
- * `--keep <file>` writes the pack of what the run used, the newest proven catalog and each package no rule refused, when
- * something of it came from the registry; otherwise it writes none and says so. It is written also when a registry read
+ * `--from <pack>` puts a file in the registry's place, for what it holds. Nothing in it is believed. Its catalog is
+ * proven by its sha512 and by its own signature, or the attestations document beside an older one, as a fetched one is,
+ * and a package is held when the sha512 of its archive is the integrity the set pins. A package needs no more: a catalog that is proven states that
+ * integrity. What a pack does not hold is the registry's own signature and the trusted publisher, which are in the
+ * packument; every rule of step 3 but these two is judged for a held package as for a fetched one. A run whose pack holds
+ * every package makes no request where the newest catalog it knows has a row of each and is not older than the one the set
+ * pins. Otherwise the registry's newest catalog is read too, the newest known judges the whole set, and only the packages
+ * the pack does not hold are fetched. A pack's catalog that is not proven is named and not used; its packages still count.
+ * With `--offline` the registry is never asked, a known catalog older than the pin is named, and a package the pack does
+ * not hold is refused as `install-not-kept`. A file that is no pack is `install-pack`.
+ *
+ * `--keep <file>` writes the pack of what the run used, the newest catalog and each package no rule refused, when
+ * something of it came from the registry; otherwise it writes none and says so. Where Studio's own catalog is the newest
+ * the pack holds none, since only what proves itself is written. It is written also when a registry read
  * failed, with what was proven before, so the next run with it as `--from` goes on from there. A pack over its caps is
  * refused as `install-pack-size`, and one that cannot be built or written as `install-pack-write`.
  *
@@ -68,12 +74,13 @@
  * or cannot get through (scripts/providers-admit-each.ts) is left out, and the others are written. So is one the
  * registry does not give: `install-kept-damaged` or `install-kept-gone` where a pack was given, else
  * `install-not-fetched`. An answer of the registry concerns the one package it was asked for; once a read got no answer
- * the registry is not asked again. While it gives no newer catalog a proven one of the pack judges alone. What was left
- * out is in `providers.missing.json` beside the lock, each package with its rule, its sentence and its engines by the
- * names the proven catalog has for them (src/lib/provider-host/providers-missing.ts). The run ends with 0, also when no
- * package is left. A set or a grants file that cannot be read, a run without a pack's proven catalog for which the
- * registry names no newest one or one this Studio cannot use, a refused `--out`, a staging directory the child changed
- * and an admission that found no clean run in its time stay refusals of the whole.
+ * the registry is not asked again. The newest catalog known always judges, Studio's own where there is no other, also
+ * where it is older than the one the set pins; so a start whose packages are all kept and listed by it makes no request,
+ * and a registry whose catalog is refused, older or not given takes no package away. What was left out is in
+ * `providers.missing.json` beside the lock, each package with its rule, its sentence and its engines by the names the
+ * proven catalog has for them (src/lib/provider-host/providers-missing.ts). The run ends with 0, also when no package is
+ * left. A set or a grants file that cannot be read, a refused `--out`, a staging directory the child changed and an
+ * admission that found no clean run in its time stay refusals of the whole.
  *
  * Exit codes: 0 written, or for a trial every step passed, printing the set's digest (`providerSetDigest`: sha256 over
  * the set's JSON, its bundled packages included, with its keys sorted at every level and no whitespace), `--out` and
@@ -81,7 +88,7 @@
  * report or `--keep` file that exists, whose parent is not a directory this user may write, or that is at `--out`,
  * inside it or at the path of the other, a bundled providers directory not named, or a set, trusted root or `--from`
  * file that cannot be read; 3 a registry read failed, naming the URL, with no retry and nothing written to `--out`, also
- * when a pack was refused before. Any other error is raised with its stack.
+ * when a pack was refused before, and never with `--each`. Any other error is raised with its stack.
  *
  * `--report <file>` writes the install report, `libredb.provider-install-report/1`
  * (src/lib/provider-install/report.ts), for every run past the command line and the report file's own check, whatever
@@ -94,18 +101,20 @@
  * The catalog command, `catalog`, fetches the registry's newest catalog and verifies it with the install's own
  * functions, then writes the catalog report, `libredb.provider-catalog-report/1`, each row with the install rules that
  * would refuse it here: exit 0 read, 1 refused, or read and its pack not written, 2 usage, 3 a registry read failed. It
- * takes `--from`, `--offline`, `--keep` and `--registry-seconds` as an install does: it reports the newer of the pack's
- * proven catalog and the registry's, and its pack holds no package.
+ * takes `--from`, `--offline`, `--keep` and `--registry-seconds` as an install does, and its pack holds no package. With
+ * `--offline` a pack's catalog that is not proven is refused as `install-pack-catalog`. Where the registry does not answer
+ * or its catalog is refused, the exit code says so and the report lists the newest catalog known all the same.
  *
  * Fetching goes through one function of the channel (`InstallChannel.fetch`), `registryFetch` on every channel, so the
  * tests run offline on recorded responses. Each package is read at three fixed URLs of https://registry.npmjs.org,
  * never at a URL a document names. The Sigstore trust material is the pinned trusted root unless
  * `--sigstore-trusted-root` names another (lead decision Q3 of the plan); the downgrade rule is judged only against
- * `--previous` (Q5); the newest catalog is read on every run that fetches anything (Q4), so a registry outage fails that run, which is honest.
+ * `--previous` (Q5); the newest catalog is read on every run that fetches anything (Q4), so a registry outage fails that
+ * run, which is honest, unless it was given `--each`.
  *
  * The command ships on three channels, one source, as the lock command does: the npm launcher (bin/studio.js) and each
  * image's `libredb-studio` wrapper (docker/libredb-studio.mjs) import the Node.js module scripts/build-install-module.mjs
- * builds and run its `main`, the child admission being `providers-admit.mjs` beside it; a checkout of Studio runs this
+ * builds and run its `main`, which carries this Studio's own version and catalog, the child admission being `providers-admit.mjs` beside it; a checkout of Studio runs this
  * file under Bun, the child admission being scripts/providers-admit.ts.
  *
  * Run: libredb-studio providers install --set <absolute file> --out <absolute directory> [--grants <absolute file>]
@@ -134,13 +143,28 @@ import {
 } from "../src/lib/provider-host/providers-lock-format";
 import type { MissingEngine, MissingFacts } from "../src/lib/provider-host/missing-engines";
 import { type MissingPackage, missingText, oneLine } from "../src/lib/provider-host/providers-missing";
-import { type CatalogRow, type ProviderCatalog, readProviderCatalog } from "../src/lib/provider-install/catalog";
+import {
+  type CatalogRefusal,
+  type CatalogRow,
+  type ProviderCatalog,
+  readProviderCatalog,
+} from "../src/lib/provider-install/catalog";
+import {
+  type KnownNeeds,
+  needRefusal,
+  NEEDS_FILE,
+  readProviderNeeds,
+  type StudioVersions,
+  neededStudio,
+} from "../src/lib/provider-install/needs";
+import { type KnownCatalog, newestKnown } from "../src/lib/provider-install/newest-catalog";
 import {
   bundledRefusals,
   CATALOG_PACKAGE,
   catalogRefusals,
   compareVersions,
   downgradeRefusal,
+  engineRefusal,
   INSTALL_CONTRACT,
   type InstallRefusal,
   type LockedPackage,
@@ -176,6 +200,7 @@ import {
   type RunRefusal,
   readCatalogReport,
   readInstallReport,
+  type RegistryProblem,
 } from "../src/lib/provider-install/report";
 import {
   type ProviderSetPackage,
@@ -194,15 +219,21 @@ import {
 } from "../src/lib/provider-install/staging";
 import { readProviderTarball, TARBALL_BYTE_CAP, type TarEntry } from "../src/lib/provider-install/tarball";
 import {
+  CATALOG_SIGNATURE_FILE,
+  FIRST_SIGNED_SEQUENCE,
   type NpmRegistryKey,
   type PackageVersion,
   PINNED_NPM_KEYS,
   pinnedTrustMaterial,
+  provenanceDate,
+  signatureDate,
+  verifyCatalogSignature,
   verifyIntegrity,
   verifyProvenance,
   verifyRegistrySignature,
   verifyTrustedPublisher,
 } from "../src/lib/provider-install/verify";
+import type { OwnStudio } from "./own-studio.mjs";
 import { type AdmissionLimits, admit, admitEach, removePackages, START_LIMITS } from "./providers-admit-each";
 import {
   type PackageWithoutEntry,
@@ -389,7 +420,7 @@ export function catalogArguments(argv: readonly string[]): CatalogArguments | nu
 
 /**
  * A registry read that failed: the URL and what went wrong. The run exits 3 on it, writing nothing to `--out`, but for
- * one with `--each`, in which only a run without a pack's proven catalog does.
+ * one with `--each`, which leaves out the packages it did not get.
  */
 export class RegistryReadError extends Error {
   constructor(
@@ -471,10 +502,28 @@ export interface InstallChannel {
   readonly fetch: RegistryFetch;
   readonly keys: readonly NpmRegistryKey[];
   readonly provenance: ProvenanceCheck;
+  readonly catalogSignature: typeof verifyCatalogSignature;
+  readonly own: RunningStudio;
 }
 
-/** The channel of a real run: the environment's bundled directory, the registry and the pinned keys. */
-export function defaultChannel(admitProgram: string): InstallChannel {
+/** The Studio a run belongs to: its version, its provider SDK's and the provider catalog it came with. */
+export interface RunningStudio extends StudioVersions {
+  readonly catalog: KnownCatalog;
+}
+
+/** What `ownStudio` read, its catalog through the readers a fetched one goes through; an error for one they refuse. */
+export function runningStudio({ version, sdk, catalog: { version: of, integrity, files } }: OwnStudio): RunningStudio {
+  const read = readCatalogFiles((name) => Buffer.from(files[name]));
+  if ("refusals" in read) {
+    const [{ rule, reason }] = read.refusals as [CatalogFileRefusal];
+    throw new Error(`the provider catalog ${of} this Studio came with is refused: ${rule}: ${reason}`);
+  }
+  const provenAt = signatureDate(JSON.parse(files[CATALOG_SIGNATURE_FILE]));
+  return { version, sdk, catalog: { origin: "studio", version: of, integrity, provenAt, ...read } };
+}
+
+/** The channel of a real run: the environment's bundled directory, the registry, the pinned keys and this Studio. */
+export function defaultChannel(admitProgram: string, own: OwnStudio): InstallChannel {
   return {
     bundled: process.env[BUNDLED_VARIABLE],
     admitProgram,
@@ -483,6 +532,8 @@ export function defaultChannel(admitProgram: string): InstallChannel {
     fetch: registryFetch,
     keys: PINNED_NPM_KEYS,
     provenance: verifyProvenance,
+    catalogSignature: verifyCatalogSignature,
+    own: runningStudio(own),
   };
 }
 
@@ -716,15 +767,21 @@ function versionDist(packument: unknown, version: string): Record<string, unknow
   return typeof dist === "object" && dist !== null ? (dist as Record<string, unknown>) : undefined;
 }
 
-/** A verified version: its tarball with its entries, and the attestations document that came with it, null for none. */
+/** A version's tarball with its entries. */
 interface VerifiedVersion {
   readonly entries: readonly TarEntry[];
   readonly tarball: Uint8Array;
-  readonly proof: unknown;
 }
 
 /** A verified version, or its refusals. */
 type Fetched = VerifiedVersion | { readonly refusals: PackageProblem[] };
+
+/** The refusal of a tarball over the cap, or null. */
+function sizeRefusal(id: PackageVersion, tarball: Uint8Array): InstallRefusal | null {
+  if (tarball.length <= TARBALL_BYTE_CAP) return null;
+  const reason = `its tarball is over the ${TARBALL_BYTE_CAP} bytes an installed package may have`;
+  return { rule: "install-size", ...id, reason };
+}
 
 /** Fetches and verifies one version: its size, then the four checks, then its tarball read by the strict reader. */
 async function fetchVerified(
@@ -736,10 +793,8 @@ async function fetchVerified(
 ): Promise<Fetched> {
   const packument = await registry.packument(id.name);
   const tarball = await registry.tarball(id);
-  if (tarball.length > TARBALL_BYTE_CAP) {
-    const reason = `its tarball is over the ${TARBALL_BYTE_CAP} bytes an installed package may have`;
-    return { refusals: [{ rule: "install-size", ...id, reason }] };
-  }
+  const tooLarge = sizeRefusal(id, tarball);
+  if (tooLarge !== null) return { refusals: [tooLarge] };
   const attestations = await registry.attestations(id, packument);
   const refusals = [
     verifyIntegrity(id, tarball, integrity, packument),
@@ -748,11 +803,11 @@ async function fetchVerified(
     verifyTrustedPublisher(id, packument),
   ].filter((refusal) => refusal !== null);
   if (refusals.length > 0) return { refusals };
-  return unpacked(id, tarball, attestations);
+  return unpacked(id, tarball);
 }
 
-/** A version whose tarball was verified, its entries read by the strict reader, or that reader's refusal. */
-function unpacked(id: PackageVersion, tarball: Uint8Array, proof: unknown): Fetched {
+/** The entries of a version's tarball, read by the strict reader, or that reader's refusal. */
+function unpacked(id: PackageVersion, tarball: Uint8Array): Fetched {
   const read = readProviderTarball(tarball);
   if (!read.ok) {
     const at = read.refusal.entry === null ? "" : ` at entry ${read.refusal.entry}`;
@@ -760,12 +815,14 @@ function unpacked(id: PackageVersion, tarball: Uint8Array, proof: unknown): Fetc
       refusals: [{ rule: read.refusal.rule, ...id, reason: `its tarball is refused as ${read.refusal.problem}${at}` }],
     };
   }
-  return { entries: read.entries, tarball, proof };
+  return { entries: read.entries, tarball };
 }
 
-/** A catalog that was proven, with what proves it again: its tarball, the sha512 of it and its attestations document. */
-interface ProvenCatalog extends VersionedCatalog {
-  readonly integrity: string;
+/**
+ * A catalog that was proven, with what proves it again: its tarball, and its attestations document where that proved it,
+ * null where its own signature did.
+ */
+interface ProvenCatalog extends KnownCatalog {
   readonly tarball: Uint8Array;
   readonly proof: unknown;
 }
@@ -781,29 +838,106 @@ async function fetchCatalog(
   channel: InstallChannel,
   trust: TrustMaterial,
 ): Promise<CatalogRead> {
-  const fetched = await fetchVerified(registry, id, integrity, channel, trust);
-  return "refusals" in fetched ? fetched : catalogOf(id, integrity, fetched);
+  const packument = await registry.packument(id.name);
+  const tarball = await registry.tarball(id);
+  const tooLarge = sizeRefusal(id, tarball);
+  const refusals =
+    tooLarge !== null
+      ? [tooLarge]
+      : [
+          verifyIntegrity(id, tarball, integrity, packument),
+          verifyRegistrySignature(id, integrity, packument, channel.keys),
+          verifyTrustedPublisher(id, packument),
+        ].filter((refusal) => refusal !== null);
+  if (refusals.length > 0) return { refusals };
+  const read = unpacked(id, tarball);
+  if ("refusals" in read) return read;
+  const files = fileMap(read.entries);
+  const attestations = isSelfProven(files) ? null : await registry.attestations(id, packument);
+  const proven = prove(id, integrity, files, attestations, channel, trust);
+  if ("rule" in proven) return { refusals: [proven] };
+  return catalogOf(id, files, { origin: "registry", integrity, tarball, proof: attestations, ...proven });
 }
 
-/** The catalog in the files of a verified catalog package version, or the refusals of its `catalog.json`. */
-function catalogOf(id: PackageVersion, integrity: string, { entries, tarball, proof }: VerifiedVersion): CatalogRead {
-  const file = entries.find((entry) => entry.kind === "file" && entry.path === "catalog.json");
-  if (file === undefined || file.kind !== "file") {
-    return { refusals: [{ rule: "catalog-shape", ...id, reason: "the catalog package holds no catalog.json" }] };
-  }
-  const read = readProviderCatalog(file.bytes);
-  if (Array.isArray(read)) {
-    return {
-      refusals: read.map(({ rule, pointer, problem }) => ({ rule, ...id, reason: `${pointer} is ${problem}` })),
-    };
-  }
-  return { catalog: { version: id.version, catalog: read as ProviderCatalog, integrity, tarball, proof } };
+/** The files among `entries` by their paths. */
+function fileMap(entries: readonly TarEntry[]): ReadonlyMap<string, Uint8Array> {
+  return new Map(entries.flatMap((entry) => (entry.kind === "file" ? [[entry.path, entry.bytes] as const] : [])));
 }
 
 /**
- * The catalog a pack holds, proven as the registry's is by its provenance over the bytes: the sha512 of the archive is
- * the integrity stated, and the attestations document beside it names exactly this version with that sha512. The
- * registry's own signature and trusted publisher are in its packument, which a pack does not hold.
+ * Whether the catalog package of `files` is to be proven by a signature among them: it holds one, or its sequence is one
+ * the release signs.
+ */
+function isSelfProven(files: ReadonlyMap<string, Uint8Array>): boolean {
+  if (files.has(CATALOG_SIGNATURE_FILE)) return true;
+  const document = decodeJson(files.get("catalog.json") ?? new Uint8Array())?.value;
+  return isObject(document) && typeof document.sequence === "number" && document.sequence >= FIRST_SIGNED_SEQUENCE;
+}
+
+/**
+ * Proves the catalog package of `files`, by the signature among them where it has to have one and by npm's provenance
+ * otherwise: the day it was signed, null where nothing states one, or the refusal. Neither takes the place of the other.
+ * The checks raise on what no release writes, and in bytes of a registry or a pack that refuses the catalog as any other
+ * changed byte does.
+ */
+function prove(
+  id: PackageVersion,
+  integrity: string,
+  files: ReadonlyMap<string, Uint8Array>,
+  attestations: unknown,
+  channel: InstallChannel,
+  trust: TrustMaterial,
+): { readonly provenAt: Date | null } | InstallRefusal {
+  const isSigned = isSelfProven(files);
+  try {
+    if (isSigned) return channel.catalogSignature({ version: id.version, files }, trust);
+    return channel.provenance(id, integrity, attestations, trust) ?? { provenAt: provenanceDate(attestations) };
+  } catch (error) {
+    const [rule, what] = isSigned
+      ? ["install-catalog-signature", CATALOG_SIGNATURE_FILE]
+      : ["install-provenance", "attestations document"];
+    return { rule, ...id, reason: `its ${what} cannot be read: ${(error as Error).message}` };
+  }
+}
+
+/** A refusal of a file of the catalog package, without the version it was read for. */
+type CatalogFileRefusal = Pick<InstallRefusal, "rule" | "reason">;
+
+/** What the files of a catalog package say, or the refusals of its `catalog.json` and its `needs.json`. */
+function readCatalogFiles(
+  fileOf: (name: "catalog.json" | typeof NEEDS_FILE) => Uint8Array | undefined,
+): Pick<KnownCatalog, "catalog" | "needs"> | { readonly refusals: CatalogFileRefusal[] } {
+  const file = fileOf("catalog.json");
+  if (file === undefined) {
+    return { refusals: [{ rule: "catalog-shape", reason: "the catalog package holds no catalog.json" }] };
+  }
+  const catalog = readProviderCatalog(file);
+  const stated = fileOf(NEEDS_FILE);
+  // A catalog from before the file states no needs.
+  const needs = stated === undefined ? null : readProviderNeeds(stated);
+  const refusals = [catalog, needs].flatMap((read) => (Array.isArray(read) ? (read as CatalogRefusal[]) : []));
+  if (refusals.length > 0) {
+    return { refusals: refusals.map(({ rule, pointer, problem }) => ({ rule, reason: `${pointer} is ${problem}` })) };
+  }
+  return { catalog: catalog as ProviderCatalog, needs: needs as KnownNeeds };
+}
+
+/** The catalog in the `files` of a catalog package version that was `proven`, or the refusals of them. */
+function catalogOf(
+  id: PackageVersion,
+  files: ReadonlyMap<string, Uint8Array>,
+  proven: Omit<ProvenCatalog, "version" | "catalog" | "needs">,
+): CatalogRead {
+  const read = readCatalogFiles((name) => files.get(name));
+  if ("refusals" in read) return { refusals: read.refusals.map((refusal) => ({ ...id, ...refusal })) };
+  return { catalog: { version: id.version, ...read, ...proven } };
+}
+
+/**
+ * The catalog a pack holds, proven as the registry's is: the sha512 of the archive is the integrity stated, and the
+ * signature among its files proves them, or for an older catalog the attestations document beside it, which names exactly
+ * this version with that sha512. The registry's own signature and trusted publisher are in its packument, which a pack
+ * does not hold.
  */
 function packCatalog(held: PackCatalog, channel: InstallChannel, trust: TrustMaterial): CatalogRead {
   const { version, integrity, archive, proof } = held;
@@ -814,17 +948,18 @@ function packCatalog(held: PackCatalog, channel: InstallChannel, trust: TrustMat
     const reason = `its archive's sha512 is ${actual}, not the ${integrity} the pack states`;
     return { refusals: [{ rule: "install-integrity", ...id, reason }] };
   }
-  let refusal: InstallRefusal | null;
-  try {
-    refusal = channel.provenance(id, integrity, proof, trust);
-  } catch (error) {
-    // The check raises on what no registry writes. In a file that anything may have changed it is one more changed byte.
-    const reason = `its attestations document cannot be read: ${(error as Error).message}`;
-    refusal = { rule: "install-provenance", ...id, reason };
-  }
-  if (refusal !== null) return { refusals: [refusal] };
-  const read = unpacked(id, tarball, proof);
-  return "refusals" in read ? read : catalogOf(id, integrity, read);
+  const read = unpacked(id, tarball);
+  if ("refusals" in read) return read;
+  const files = fileMap(read.entries);
+  const proven = prove(id, integrity, files, proof, channel, trust);
+  if ("rule" in proven) return { refusals: [proven] };
+  return catalogOf(id, files, {
+    origin: "kept",
+    integrity,
+    tarball,
+    proof: isSelfProven(files) ? null : proof,
+    ...proven,
+  });
 }
 
 function sha512Integrity(bytes: Uint8Array): string {
@@ -833,25 +968,32 @@ function sha512Integrity(bytes: Uint8Array): string {
 
 /**
  * What a run proved and uses: the newest catalog, and each package no rule refused. `--keep` writes it, and only when
- * something of it came from the registry.
+ * something of it came from the registry. Studio's own catalog is known too and is never written: a pack holds what
+ * proves itself.
  */
 class UsedPackages {
-  private catalog: ProvenCatalog | null = null;
+  /** The newest proven catalog, which Studio's own may still be newer than. */
+  proven: ProvenCatalog | null = null;
   private readonly packages = new Map<string, PackPackage>();
   private isFetched = false;
 
+  constructor(private readonly own: KnownCatalog) {}
+
   /** Begins with what a pack gave: its catalog, null when it is not proven, and the packages of the set it holds. */
   hold(catalog: ProvenCatalog | null, held: ReadonlyMap<string, PackPackage>): void {
-    this.catalog = catalog;
+    this.proven = catalog;
     for (const [name, pkg] of held) this.packages.set(name, pkg);
   }
 
-  /** A catalog read from the registry. The one of the higher sequence stays, and it is the answer. */
-  newerCatalog(read: ProvenCatalog): ProvenCatalog {
-    if (this.catalog !== null && this.catalog.catalog.sequence >= read.catalog.sequence) return this.catalog;
-    this.catalog = read;
-    this.isFetched = true;
-    return read;
+  /** The newest catalog the run knows. */
+  newest(): KnownCatalog {
+    return newestKnown(this.own, [this.proven]);
+  }
+
+  /** A catalog read from the registry, which stays where it is the newest the run knows. */
+  fetched(read: ProvenCatalog): void {
+    if (newestKnown(this.own, [this.proven, read]) === read) this.isFetched = true;
+    if (this.proven === null || newestKnown(this.proven, [read]) === read) this.proven = read;
   }
 
   /** A package that no rule refused, with its tarball. A held one is here already. */
@@ -868,9 +1010,12 @@ class UsedPackages {
 
   /** The pack of it, or null when nothing of it came from the registry. */
   pack(): ProviderPack | null {
-    if (this.catalog === null || !this.isFetched) return null;
-    const { version, integrity, tarball, proof } = this.catalog;
-    const catalog = { version, integrity, archive: Buffer.from(tarball).toString("base64"), proof };
+    if (!this.isFetched) return null;
+    let catalog: PackCatalog | null = null;
+    if (this.proven !== null && this.newest() === this.proven) {
+      const { version, integrity, tarball, proof } = this.proven;
+      catalog = { version, integrity, archive: Buffer.from(tarball).toString("base64"), proof };
+    }
     return { catalog, packages: [...this.packages.values()].sort((a, b) => (a.name < b.name ? -1 : 1)) };
   }
 }
@@ -914,7 +1059,8 @@ function keepPack(prefix: string, file: string, used: UsedPackages): RunRefusal 
   } catch (error) {
     return refused("install-pack-write", `the pack cannot be written (${errnoOf(error)})`);
   }
-  console.log(`${prefix}: wrote the pack ${file}: catalog ${pack.catalog.version}, packages: ${pack.packages.length}`);
+  const catalog = pack.catalog === null ? "no catalog" : `catalog ${pack.catalog.version}`;
+  console.log(`${prefix}: wrote the pack ${file}: ${catalog}, packages: ${pack.packages.length}`);
   return null;
 }
 
@@ -967,15 +1113,15 @@ async function latestCatalog(
 
 /** The catalogs a set is judged by, null where one could not be read, and the refusals that kept it from being read. */
 interface Catalogs {
-  readonly pinned: ProvenCatalog | null;
-  readonly newest: ProvenCatalog | null;
+  readonly pinned: KnownCatalog | null;
+  readonly newest: KnownCatalog | null;
   readonly refusals: InstallRefusal[];
   /** Why what judges may not be the newest catalog, a sentence each. */
   readonly notNewest?: readonly string[];
 }
 
 /** One catalog for both. */
-function soleCatalog(catalog: ProvenCatalog, notNewest: readonly string[] = []): Catalogs {
+function soleCatalog(catalog: KnownCatalog, notNewest: readonly string[] = []): Catalogs {
   return { pinned: catalog, newest: catalog, refusals: [], notNewest };
 }
 
@@ -984,13 +1130,17 @@ function noLatestRefusal(version: string): InstallRefusal {
   return { rule: "install-catalog-rollback", name: CATALOG_PACKAGE, version, reason: NO_LATEST_SENTENCE };
 }
 
-/** The proven catalog of a pack for both, where the registry is not asked or gave none to use, each of `reasons` why. */
-function packAlone(proven: ProvenCatalog, pin: ProviderSetPin, reasons: readonly string[]): Catalogs {
-  const judges = reasons.map((reason) => `${reason}, so the pack's catalog ${proven.version} judges the set`);
-  return soleCatalog(proven, isOlder(proven, pin) ? [...judges, olderSentence(proven.version, pin.version)] : judges);
+/** The catalog `known` for both, where the registry gives none or is not asked, each of `reasons` what kept it from it. */
+function knownAlone(known: KnownCatalog, pin: ProviderSetPin, reasons: readonly string[]): Catalogs {
+  const judges = reasons.map((reason) => `${reason}, so ${knownName(known)} judges the set`);
+  return soleCatalog(known, isOlder(known, pin) ? [...judges, olderSentence(known, pin.version)] : judges);
 }
 
-/** The pinned catalog and the registry's newest, each verified, or the refusals that keep either from being read. */
+/**
+ * The pinned catalog and the newest known, the registry's newest among them, each verified, or the refusals that keep
+ * either from being read. Where the set pins the catalog Studio came with and the registry names an older one as its
+ * newest, as a mirror that is behind does, Studio's own is both: that registry may not have it yet.
+ */
 async function readCatalogs(
   registry: Registry,
   pin: ProviderSetPin,
@@ -998,52 +1148,58 @@ async function readCatalogs(
   trust: TrustMaterial,
   used: UsedPackages,
 ): Promise<Catalogs> {
+  const latest = await latestCatalog(registry);
+  const own = channel.own.catalog;
+  const isOwnPinned = pin.version === own.version && pin.integrity === own.integrity;
+  if (isOwnPinned && latest !== null && compareVersions(latest.version, own.version) < 0) return soleCatalog(own);
   const pinnedId = { name: CATALOG_PACKAGE, version: pin.version };
   const pinned = await fetchCatalog(registry, pinnedId, pin.integrity, channel, trust);
   if ("refusals" in pinned) return { pinned: null, newest: null, refusals: pinned.refusals };
-  used.newerCatalog(pinned.catalog);
-  const latest = await latestCatalog(registry);
+  used.fetched(pinned.catalog);
   if (latest === null) {
     return { pinned: pinned.catalog, newest: null, refusals: [noLatestRefusal(pin.version)] };
   }
-  if (latest.version === pin.version) return soleCatalog(pinned.catalog);
+  if (latest.version === pin.version) return { pinned: pinned.catalog, newest: used.newest(), refusals: [] };
   const latestId = { name: CATALOG_PACKAGE, version: latest.version };
   const newest = await fetchCatalog(registry, latestId, latest.integrity, channel, trust);
   if ("refusals" in newest) return { pinned: pinned.catalog, newest: null, refusals: newest.refusals };
-  used.newerCatalog(newest.catalog);
-  const above = pinned.catalog.catalog.sequence > newest.catalog.catalog.sequence;
+  used.fetched(newest.catalog);
+  // Where Studio's own catalog is as new as the pinned one, a registry that answers an older one goes back on nothing.
+  const other = newestKnown(own, [newest.catalog]);
+  const above = pinned.catalog.catalog.sequence > other.catalog.sequence;
   const reason = `its sequence ${pinned.catalog.catalog.sequence} is above the sequence ${newest.catalog.catalog.sequence} of the registry's newest catalog ${latest.version}`;
   return {
     pinned: pinned.catalog,
-    newest: newest.catalog,
+    newest: above ? newest.catalog : used.newest(),
     refusals: above ? [{ rule: "install-catalog-rollback", ...pinnedId, reason }] : [],
   };
 }
 
 /**
- * The newest catalog there is beside `held`, a pack's proven one or null: the registry's newest, or `held` when that is
- * as new or newer, so that no older catalog hides a withdrawal. The registry's is not read when it is `held` itself.
- * Null when the registry names no latest version.
+ * Reads the registry's newest catalog into `used`, unless that is the one a pack gave, and answers the refusals that keep
+ * it from being read, none when it was, or null when the registry names no latest version. What counts then is the newest
+ * `used` knows.
  */
-async function newestCatalog(
+async function readNewest(
   registry: Registry,
-  held: ProvenCatalog | null,
   channel: InstallChannel,
   trust: TrustMaterial,
   used: UsedPackages,
-): Promise<CatalogRead | null> {
+): Promise<InstallRefusal[] | null> {
   const latest = await latestCatalog(registry);
   if (latest === null) return null;
-  if (held !== null && latest.version === held.version && latest.integrity === held.integrity) return { catalog: held };
-  const id = { name: CATALOG_PACKAGE, version: latest.version };
-  const read = await fetchCatalog(registry, id, latest.integrity, channel, trust);
-  return "refusals" in read ? read : { catalog: used.newerCatalog(read.catalog) };
+  const held = used.proven;
+  if (held !== null && latest.version === held.version && latest.integrity === held.integrity) return [];
+  const latestId = { name: CATALOG_PACKAGE, version: latest.version };
+  const read = await fetchCatalog(registry, latestId, latest.integrity, channel, trust);
+  if ("refusals" in read) return read.refusals;
+  used.fetched(read.catalog);
+  return [];
 }
 
-/** What a pack gives a set: its catalog when it is proven, or why it is not, and the packages it holds as the set pins. */
+/** What a pack gives a set: its catalog when it is proven, null when it has none, and the packages it holds as the set pins. */
 interface PackContent {
-  readonly catalog: CatalogRead;
-  readonly version: string;
+  readonly catalog: ProvenCatalog | null;
   readonly held: ReadonlyMap<string, PackPackage>;
   /** The names of the set the pack has an archive of at the set's version, held or not. */
   readonly named: ReadonlySet<string>;
@@ -1068,7 +1224,21 @@ function packContent(
     if (found === undefined || found.integrity !== integrity) continue;
     if (sha512Integrity(Buffer.from(found.archive, "base64")) === integrity) held.set(name, found);
   }
-  return { catalog: packCatalog(pack.catalog, channel, trust), version: pack.catalog.version, held, named };
+  return { catalog: provenPackCatalog(PREFIX, pack, channel, trust).catalog, held, named };
+}
+
+/** The proven catalog of `pack`, null without one; a line names one that is not proven, and its refusals are beside it. */
+function provenPackCatalog(
+  prefix: string,
+  { catalog: held }: ProviderPack,
+  channel: InstallChannel,
+  trust: TrustMaterial,
+): { readonly catalog: ProvenCatalog | null; readonly refusals: InstallRefusal[] } {
+  if (held === null) return { catalog: null, refusals: [] };
+  const read = packCatalog(held, channel, trust);
+  if (!("refusals" in read)) return { catalog: read.catalog, refusals: [] };
+  console.log(`${prefix}: ${CATALOG_PACKAGE}@${held.version}: ${unprovenSentence(read.refusals)}, so it is not used`);
+  return { catalog: null, refusals: read.refusals };
 }
 
 /** The sentence, up to its consequence, of a pack's catalog that is not proven. */
@@ -1080,15 +1250,15 @@ const NOT_KEPT_SENTENCE = "the pack does not hold it with the sha512 the set pin
 const OFFLINE_CONSEQUENCE = `and ${OFFLINE} asks no registry`;
 const ONLINE_CONSEQUENCE = "so the registry is asked for it";
 
-/** The refusal of a pack's catalog that is not proven, in a run that asks no registry. */
-function packCatalogRefusal(version: string, refusals: readonly InstallRefusal[]): InstallRefusal {
+/** The refusal of a pack's catalog that is not proven, in a catalog read that asks no registry. */
+function packCatalogRefusal({ version }: PackCatalog, refusals: readonly InstallRefusal[]): InstallRefusal {
   const reason = `${unprovenSentence(refusals)}, ${OFFLINE_CONSEQUENCE}`;
   return { rule: "install-pack-catalog", name: CATALOG_PACKAGE, version, reason };
 }
 
-/** The line of a pack's catalog that is not proven, in a run that asks the registry for it. */
-function packCatalogLine(prefix: string, version: string, refusals: readonly InstallRefusal[]): string {
-  return `${prefix}: ${CATALOG_PACKAGE}@${version}: ${unprovenSentence(refusals)}, ${ONLINE_CONSEQUENCE}`;
+/** How a line names a catalog the registry did not give. */
+function knownName({ origin, version }: KnownCatalog): string {
+  return origin === "studio" ? `this Studio's own catalog ${version}` : `the pack's catalog ${version}`;
 }
 
 /** Whether `catalog` is older than the one a set pins. */
@@ -1096,9 +1266,10 @@ function isOlder(catalog: VersionedCatalog, pin: ProviderSetPin): boolean {
   return compareVersions(catalog.version, pin.version) < 0;
 }
 
-/** What is said of a pack's catalog older than the one the set pins. */
-function olderSentence(version: string, pinned: string): string {
-  return `${CATALOG_PACKAGE}@${version}: the pack's catalog is older than ${CATALOG_PACKAGE}@${pinned}, which the set was made with, so a withdrawal in between is not known`;
+/** What is said of a known catalog older than the one the set pins, in a run that reads none of the registry. */
+function olderSentence({ origin, version }: KnownCatalog, pinned: string): string {
+  const whose = origin === "studio" ? "this Studio's own" : "the pack's";
+  return `${CATALOG_PACKAGE}@${version}: ${whose} catalog is older than ${CATALOG_PACKAGE}@${pinned}, which the set was made with, so a withdrawal in between is not known`;
 }
 
 /** A refusal of a set package, with what a sentence about the package names where it is left out. */
@@ -1120,8 +1291,9 @@ interface JudgedPackage {
 
 /**
  * Every refusal of one set package, its entries when it has none, and what its files state. `read` answers its verified
- * files, from the registry or from a pack: every rule here is judged alike for both. With `each` a package the catalogs
- * refuse is not read: it is left out whatever its files are, and nobody waits for them.
+ * files, from the registry or from a pack: every rule here is judged alike for both. A package whose catalog row alone
+ * refuses it is not read, so it is not downloaded either; with `each` neither is any other refused one, since it is left
+ * out whatever its files are.
  */
 async function judgePackage(
   read: (pkg: ProviderSetPackage) => Promise<Fetched>,
@@ -1131,15 +1303,29 @@ async function judgePackage(
     readonly bundled: readonly LockEntry[];
     readonly previous: readonly LockedPackage[];
     readonly each: boolean;
+    readonly own: StudioVersions;
+    readonly isKept: boolean;
   },
 ): Promise<JudgedPackage> {
   const refusals: PackageProblem[] = [];
   const downgrade = downgradeRefusal(pkg, context.previous);
   if (downgrade !== null) refusals.push(downgrade);
   const { pinned, newest } = context.catalogs;
-  const judged = pinned === null || newest === null ? null : catalogRefusals(pkg, pinned, newest);
-  if (judged !== null) refusals.push(...judged.refusals);
-  const fetched: Fetched = context.each && refusals.length > 0 ? { refusals: [] } : await read(pkg);
+  let row: CatalogRow | null = null;
+  let isRowRefused = false;
+  if (pinned !== null && newest !== null) {
+    const judged = catalogRefusals(pkg, pinned, newest);
+    const ofRow = [
+      ...judged.refusals,
+      needRefusal(pkg, newest.needs, context.own, context.isKept),
+      ...(judged.row === null ? [] : rowRefusals(pkg, judged.row, pinned.version)),
+    ].filter((refusal) => refusal !== null);
+    row = judged.row;
+    isRowRefused = ofRow.length > 0;
+    refusals.push(...ofRow);
+  }
+  const isLeft = isRowRefused || (context.each && refusals.length > 0);
+  const fetched: Fetched = isLeft ? { refusals: [] } : await read(pkg);
   if ("refusals" in fetched) {
     return {
       refusals: [...refusals, ...fetched.refusals],
@@ -1157,11 +1343,11 @@ async function judgePackage(
   );
   const { refusals: own, facts } = packageFacts(pkg, fetched.entries);
   refusals.push(...own);
-  if (facts !== null && judged !== null && judged.row !== null && pinned !== null) {
-    refusals.push(...rowRefusals(pkg, facts, judged.row, pinned.version));
-  }
+  const other =
+    facts === null || row === null || pinned === null ? null : engineRefusal(pkg, facts.engines, row, pinned.version);
+  if (other !== null) refusals.push(other);
   refusals.push(...bundledRefusals(pkg, facts?.engines ?? null, context.bundled));
-  if (refusals.length > 0 || judged === null) return { refusals, staged: null, facts, unpackedSize, manifest };
+  if (refusals.length > 0 || row === null) return { refusals, staged: null, facts, unpackedSize, manifest };
   const staged = { name: pkg.name, version: pkg.version, entries: fetched.entries, tarball: fetched.tarball };
   return { refusals, staged, facts, unpackedSize, manifest };
 }
@@ -1196,8 +1382,10 @@ interface RunRecord {
   /** The refusals of `--previous` and `--out`, printed after the others. */
   readonly early: RunRefusal[];
   admissionMs: number | null;
-  /** The newest proven catalog, which names the engines of a package left out. */
-  catalog: ProvenCatalog | null;
+  /** The newest catalog that judged the set. */
+  catalog: KnownCatalog | null;
+  /** The newest proven catalog, whose own files name the engines of a package left out. */
+  proven: ProvenCatalog | null;
 }
 
 /** The refusals of the packages left out with `--each`, in the set's order. */
@@ -1260,67 +1448,66 @@ class PackageSource {
   ) {
     this.registry = offline ? null : new Registry(channel.fetch, registrySeconds);
     if (pack === null) return;
-    const { catalog, version, held } = pack;
-    used.hold("refusals" in catalog ? null : catalog.catalog, held);
-    if (this.registry !== null && "refusals" in catalog) {
-      console.log(packCatalogLine(PREFIX, version, catalog.refusals));
-    }
+    used.hold(pack.catalog, pack.held);
   }
 
   /**
-   * The catalogs `wanted` is judged by. A proven catalog of a pack stands for the set's pin, since a newer catalog has
-   * every row of an older one: it is all there is offline, and all that is needed when the pack holds every package and
-   * the catalog a row of each, so that a whole pack makes no request. An older catalog than the pin may lack a
-   * withdrawal the set was made with, so a pack of one is not whole, and offline a line says so. Otherwise the
-   * registry's newest is read too, and a set that pins a newer catalog than both is refused, since the withdrawals of
-   * that one would stay unknown.
-   * Without a proven one the registry gives the pinned and the newest.
+   * The catalogs `wanted` is judged by. Without a pack the registry gives the pinned and the newest.
    *
-   * With `--each` a proven catalog of the pack always judges, so that one package the pack lacks costs no other: alone
-   * where the registry gives no newer one this Studio can use, and a line says why, and also where both are older than
-   * the set's pin.
+   * Beside a pack the newest of its proven catalog and Studio's own stands for the set's pin, since a newer catalog has
+   * every row of an older one: it is all there is offline, and all that is needed when the pack holds every package and
+   * the catalog a row of each, so that a whole pack makes no request. An older catalog than the pin may lack a withdrawal
+   * the set was made with, so it does not do alone, and offline a line says so. Otherwise the registry's newest is read
+   * too, and a set that pins a newer catalog than all of them is refused, since the withdrawals of that one would stay
+   * unknown.
+   *
+   * With `--each` no pack is as one that holds nothing, and the newest known always judges, so that one package the pack
+   * lacks costs no other: also where it is older than the set's pin, so that a whole pack needs no request then either,
+   * and alone where the registry gives none this Studio can use. A line says each.
    */
   async catalogs(pin: ProviderSetPin, wanted: readonly ProviderSetPackage[]): Promise<Catalogs> {
     const { registry, pack, channel, trust, used } = this;
-    if (registry === null) {
-      // The command line takes --offline only beside --from.
-      const { version, catalog } = pack as PackContent;
-      if (!("refusals" in catalog)) return packAlone(catalog.catalog, pin, []);
-      return { pinned: null, newest: null, refusals: [packCatalogRefusal(version, catalog.refusals)] };
-    }
-    if (pack === null || "refusals" in pack.catalog) return readCatalogs(registry, pin, channel, trust, used);
-    const proven = pack.catalog.catalog;
+    const known = used.newest();
+    if (registry === null) return knownAlone(known, pin, []);
+    if (pack === null && !this.each) return readCatalogs(registry, pin, channel, trust, used);
     const isWhole =
-      !isOlder(proven, pin) &&
+      (this.each || !isOlder(known, pin)) &&
       wanted.every(
-        ({ name, version }) => pack.held.has(name) && proven.catalog.packages[name]?.[version] !== undefined,
+        ({ name, version }) => pack?.held.has(name) && known.catalog.packages[name]?.[version] !== undefined,
       );
-    if (isWhole) return soleCatalog(proven);
-    let read: CatalogRead | null;
+    if (isWhole) return knownAlone(known, pin, []);
+    let refusals: InstallRefusal[] | null;
     try {
-      read = await newestCatalog(registry, proven, channel, trust, used);
+      refusals = await readNewest(registry, channel, trust, used);
     } catch (error) {
       if (!this.each || !(error instanceof RegistryReadError)) throw error;
       this.noteUnanswered(error);
-      return packAlone(proven, pin, [error.message]);
+      return knownAlone(known, pin, [error.message]);
     }
-    if (read === null || "refusals" in read) {
-      const refusals = read === null ? [noLatestRefusal(proven.version)] : read.refusals;
-      if (!this.each) return { pinned: proven, newest: null, refusals };
-      return packAlone(
-        proven,
+    if (refusals === null || refusals.length > 0) {
+      const why = refusals ?? [noLatestRefusal(known.version)];
+      if (!this.each) return { pinned: known, newest: null, refusals: why };
+      return knownAlone(
+        known,
         pin,
-        refusals.map(({ rule, name, version, reason }) => `${name}@${version}: ${rule}: ${reason}`),
+        why.map(({ rule, name, version, reason }) => `${name}@${version}: ${rule}: ${reason}`),
       );
     }
-    if (!isOlder(read.catalog, pin)) return soleCatalog(read.catalog);
-    const reason = `the set pins it, and the newest catalog of the registry and the pack is ${read.catalog.version}`;
+    const newest = used.newest();
+    if (!isOlder(newest, pin)) return soleCatalog(newest);
+    const places =
+      pack === null
+        ? "the registry and this Studio"
+        : newest.origin === "studio"
+          ? "the registry, the pack and this Studio"
+          : "the registry and the pack";
+    const reason = `the set pins it, and the newest catalog of ${places} is ${newest.version}`;
     if (this.each) {
       const unknown = `${CATALOG_PACKAGE}@${pin.version}: ${reason}, so a withdrawal in between is not known`;
-      return soleCatalog(read.catalog, [unknown]);
+      return soleCatalog(newest, [unknown]);
     }
     const rollback = { rule: "install-catalog-rollback", name: CATALOG_PACKAGE, version: pin.version, reason };
-    return { ...soleCatalog(read.catalog), refusals: [rollback] };
+    return { ...soleCatalog(newest), refusals: [rollback] };
   }
 
   private noteUnanswered(error: RegistryReadError): void {
@@ -1355,7 +1542,7 @@ class PackageSource {
   /** The verified files of `pkg`, from the pack when it holds it, or its refusals. */
   readonly read = async (pkg: ProviderSetPackage): Promise<Fetched> => {
     const held = this.pack?.held.get(pkg.name);
-    if (held !== undefined) return unpacked(pkg, Buffer.from(held.archive, "base64"), null);
+    if (held !== undefined) return unpacked(pkg, Buffer.from(held.archive, "base64"));
     if (this.registry !== null) {
       if (this.pack !== null) {
         console.log(`${PREFIX}: ${pkg.name}@${pkg.version}: ${NOT_KEPT_SENTENCE}, ${ONLINE_CONSEQUENCE}`);
@@ -1451,7 +1638,7 @@ async function judgeSet(
   const sources: RegistrySource[] = [];
   const judgedSet = () => (runRefusals(record).length > 0 ? null : { staged, sources, unusedGrants });
   const toInstall = set.packages.filter((pkg) => !shipped.has(pkg.name));
-  const used = new UsedPackages();
+  const used = new UsedPackages(channel.own.catalog);
   const judge = async () => {
     const content = pack === null ? null : packContent(pack as ProviderPack, toInstall, channel, trust);
     const source = new PackageSource(parsed, parsed.each, content, channel, trust, used);
@@ -1461,8 +1648,8 @@ async function judgeSet(
     record.catalog = catalogs.newest ?? catalogs.pinned;
     record.notNewest = (catalogs.notNewest ?? []).map(oneLine);
     for (const sentence of record.notNewest) console.log(`${PREFIX}: ${sentence}`);
+    record.proven = used.proven;
     record.refusals.push(...catalogs.refusals.map(packageRefusal));
-    if (parsed.each && catalogs.refusals.length > 0) return;
     for (const pkg of toInstall) {
       // oxlint-disable-next-line no-await-in-loop -- one package at a time, so only one tarball is read at once.
       const judged = await judgePackage(source.read, pkg, {
@@ -1470,6 +1657,8 @@ async function judgeSet(
         bundled: bundled as readonly LockEntry[],
         previous,
         each: parsed.each,
+        own: channel.own,
+        isKept: content?.held.has(pkg.name) ?? false,
       });
       const found = record.packages.find((candidate) => candidate.name === pkg.name) as PackageRecord;
       found.judged = true;
@@ -1558,7 +1747,7 @@ async function writeSet(
     record.admissionMs = Math.round(performance.now() - admissionStarted);
     record.refusals.push(...refusals);
     if (refusals.length > 0 || parsed.trial) return "discard";
-    const missing = missingPackages(record);
+    const missing = missingPackages(record, channel.own);
     if (missing.length > 0) fs.writeFileSync(path.join(staging, MISSING_FILE_NAME), missingText(missing));
     return "commit";
   };
@@ -1592,12 +1781,12 @@ async function admitStart(
 
 /**
  * The packages `record` left out, as `providers.missing.json` names them: each by its first refusal, with its engines as
- * the proven catalog states them, or its own manifest where the catalog has no row of it.
+ * the newest catalog states them, or its own manifest where the catalog has no row of it.
  */
-function missingPackages(record: RunRecord): MissingPackage[] {
+function missingPackages(record: RunRecord, own: StudioVersions): MissingPackage[] {
   const left = record.packages.filter(({ leftOut }) => leftOut !== null);
   if (left.length === 0) return [];
-  const names = record.catalog === null ? new Map() : catalogEngineNames(record.catalog);
+  const names = record.proven === null ? new Map() : catalogEngineNames(record.proven);
   return left.map(({ name, version, leftOut, facts }) => {
     const [{ rule, reason, about = {} }] = leftOut as readonly [PackageProblem];
     const row = record.catalog?.catalog.packages[name]?.[version];
@@ -1607,22 +1796,34 @@ function missingPackages(record: RunRecord): MissingPackage[] {
       version,
       rule,
       sentence: reason,
-      about: { ...withdrawalFacts(name, version, rule, record.catalog), ...about },
+      about: { ...catalogFacts(name, version, rule, record.catalog, own), ...about },
       engines: [...ids].map((id) => names.get(id) ?? { id, name: id, products: [] }),
     };
   });
 }
 
-/** What the catalog says of a withdrawn version, and the newest version above it that this Studio could install. */
-function withdrawalFacts(name: string, version: string, rule: string, catalog: ProvenCatalog | null): MissingFacts {
-  const versions = catalog?.catalog.packages[name] ?? {};
+/**
+ * What the catalog says of a withdrawn version, and the newest version above it that this Studio could install; of a
+ * version it does not have, the day of the catalog.
+ */
+function catalogFacts(
+  name: string,
+  version: string,
+  rule: string,
+  catalog: KnownCatalog | null,
+  own: StudioVersions,
+): MissingFacts {
+  if (catalog === null) return {};
+  if (rule === "install-not-in-catalog" && catalog.provenAt !== null) return { date: catalog.provenAt.toISOString() };
+  const versions = catalog.catalog.packages[name] ?? {};
   const reason = versions[version]?.withdrawn?.reason;
   if (rule !== "install-withdrawn" || reason === undefined) return {};
   const replacement = Object.keys(versions)
     .filter((other) => {
       const row = versions[other] as CatalogRow;
       const isUsable = row.withdrawn === null && row.contract === INSTALL_CONTRACT && !row.native;
-      return isUsable && !row.stateDirectory && compareVersions(other, version) > 0;
+      const isFitting = needRefusal({ name, version: other }, catalog.needs, own, false) === null;
+      return isUsable && isFitting && !row.stateDirectory && compareVersions(other, version) > 0;
     })
     .sort(compareVersions)
     .at(-1);
@@ -1823,6 +2024,7 @@ export async function install(argv: readonly string[], channel: InstallChannel):
     early: [],
     admissionMs: null,
     catalog: null,
+    proven: null,
   };
   let outcome: InstallOutcome;
   let code: number;
@@ -1880,34 +2082,58 @@ export async function install(argv: readonly string[], channel: InstallChannel):
 
 /**
  * The reasons a catalog row is not installable here, each the installer's rule that would refuse that version: its
- * contract and its withdrawal (`catalogRefusals`, the newest catalog standing for the pinned one), its native addon and
- * its state directory (`rowRefusals`, the row's engines standing for the manifest's, which only an install reads), and
- * a name or engine id the bundled lock holds (`bundledRefusals`).
+ * contract and its withdrawal (`catalogRefusals`, the newest catalog standing for the pinned one), what it needs
+ * (`needRefusal`), its native addon and its state directory (`rowRefusals`), and a name or engine id the bundled lock holds (`bundledRefusals`).
  */
 function rowReasons(
   name: string,
   version: string,
-  newest: VersionedCatalog,
+  newest: KnownCatalog,
   bundled: readonly LockEntry[],
+  own: StudioVersions,
 ): { readonly rule: string; readonly sentence: string }[] {
   const row = newest.catalog.packages[name]?.[version] as CatalogRow;
   const pkg = { name, version, integrity: row.integrity, downgrade: false };
-  const facts = { engines: row.engines, native: false, stateDirectory: false };
   return [
     ...catalogRefusals(pkg, newest, newest).refusals,
-    ...rowRefusals(pkg, facts, row, newest.version),
+    needRefusal(pkg, newest.needs, own, false),
+    ...rowRefusals(pkg, row, newest.version),
     ...bundledRefusals(pkg, row.engines, bundled),
-  ].map(({ rule, reason }) => ({ rule, sentence: reason }));
+  ]
+    .filter((refusal) => refusal !== null)
+    .map(({ rule, reason }) => ({ rule, sentence: reason }));
+}
+
+/** `catalog` as a report names it and a set pins it. */
+function catalogPin({ version, catalog: { sequence }, integrity }: KnownCatalog): CatalogPin {
+  return { version, sequence, integrity };
+}
+
+/** What the registry did, `kind`, in place of giving a catalog that can be used, as a report states it. */
+function registryProblem(kind: RegistryProblem["kind"], answer: string | null = null): RegistryProblem {
+  return { registry: new URL(REGISTRY).host, kind, answer };
+}
+
+/** What a catalog read has found so far: the report's members, and whether the newest catalog there is was read. */
+interface CatalogRecord {
+  /** The newest catalog known, also where the registry's could not be read; null before the run came to it. */
+  catalog: KnownCatalog | null;
+  isRead: boolean;
+  /** What the registry did in place of giving a catalog that can be used; null where it is not what went wrong. */
+  problem: RegistryProblem | null;
+  rows: CatalogReportRow[];
+  readonly refusals: RunRefusal[];
 }
 
 /**
- * Reads the newest catalog, every check an install makes on it, into `found`; the exit code. It is the newer of the
- * registry's and a proven one of `--from`, and the latter alone with `--offline`.
+ * Reads the newest catalog, every check an install makes on it, into `found`; the exit code. It is the newest of the
+ * registry's, a proven one of `--from` and Studio's own, without the registry's with `--offline`. Where the registry does
+ * not answer or its catalog is refused, `found` states the newest of the others all the same: what they list is true.
  */
 async function readNewestCatalog(
   parsed: CatalogArguments,
   channel: InstallChannel,
-  found: { catalog: CatalogPin | null; rows: CatalogReportRow[]; refusals: RunRefusal[] },
+  found: CatalogRecord,
 ): Promise<number> {
   const bundledDirectory = namedBundledDirectory(channel);
   const trust = trustMaterial(parsed.trustedRoot);
@@ -1915,48 +2141,49 @@ async function readNewestCatalog(
   if (!Array.isArray(bundled))
     throw new Error(`the bundled providers directory's lock is refused: ${(bundled as LockRefusal).sentence}`);
   const pack = parsed.from === null ? null : readPackFile(parsed.from);
-  if (Array.isArray(pack)) {
-    found.refusals.push(...(pack as RunRefusal[]));
-    return 1;
-  }
-  const inPack = pack === null ? null : packCatalog((pack as ProviderPack).catalog, channel, trust);
-  const held = inPack === null || "refusals" in inPack ? null : inPack.catalog;
-  const used = new UsedPackages();
-  used.hold(held, new Map());
-  let read = inPack;
-  if (parsed.offline) {
-    if (inPack !== null && "refusals" in inPack) {
-      const { version } = (pack as ProviderPack).catalog;
-      found.refusals.push(packageRefusal(packCatalogRefusal(version, inPack.refusals)));
-      return 1;
-    }
-  } else {
-    if (inPack !== null && "refusals" in inPack) {
-      console.log(packCatalogLine(CATALOG_PREFIX, (pack as ProviderPack).catalog.version, inPack.refusals));
-    }
-    const registry = new Registry(channel.fetch, parsed.registrySeconds);
-    read = await newestCatalog(registry, held, channel, trust, used);
-  }
-  if (read === null) {
-    found.refusals.push({ rule: "install-catalog-rollback", subject: CATALOG_PACKAGE, sentence: NO_LATEST_SENTENCE });
-    return 1;
-  }
-  if ("refusals" in read) {
-    found.refusals.push(...read.refusals.map(packageRefusal));
-    return 1;
-  }
-  const { version, integrity } = read.catalog;
-  found.catalog = { version, sequence: read.catalog.catalog.sequence, integrity };
-  for (const [name, versions] of Object.entries(read.catalog.catalog.packages)) {
-    for (const [version, row] of Object.entries(versions)) {
-      const reasons = rowReasons(name, version, read.catalog, bundled as readonly LockEntry[]);
-      found.rows.push({ name, version, row, installable: reasons.length === 0, reasons });
+  const used = new UsedPackages(channel.own.catalog);
+  try {
+    const refusals = Array.isArray(pack)
+      ? (pack as RunRefusal[])
+      : await readIntoUsed(parsed, pack as ProviderPack | null, channel, trust, used);
+    found.refusals.push(...refusals);
+    if (!Array.isArray(pack) && !parsed.offline && refusals.length > 0) found.problem = registryProblem("refused");
+  } finally {
+    const known = used.newest();
+    found.catalog = known;
+    for (const [name, versions] of Object.entries(known.catalog.packages)) {
+      for (const [version, row] of Object.entries(versions)) {
+        const reasons = rowReasons(name, version, known, bundled as readonly LockEntry[], channel.own);
+        const needs = neededStudio(name, version, known.needs, channel.own);
+        found.rows.push({ name, version, row, needs, installable: reasons.length === 0, reasons });
+      }
     }
   }
+  if (found.refusals.length > 0) return 1;
+  found.isRead = true;
   const refusal = parsed.keep === null ? null : keepPack(CATALOG_PREFIX, parsed.keep, used);
   if (refusal === null) return 0;
   found.refusals.push(refusal);
   return 1;
+}
+
+/** Reads the catalog of `pack` and, unless `--offline`, the registry's newest into `used`; the refusals of that read. */
+async function readIntoUsed(
+  parsed: CatalogArguments,
+  pack: ProviderPack | null,
+  channel: InstallChannel,
+  trust: TrustMaterial,
+  used: UsedPackages,
+): Promise<RunRefusal[]> {
+  const held = pack === null ? null : provenPackCatalog(CATALOG_PREFIX, pack, channel, trust);
+  used.hold(held?.catalog ?? null, new Map());
+  if (!parsed.offline) {
+    const refusals = await readNewest(new Registry(channel.fetch, parsed.registrySeconds), channel, trust, used);
+    if (refusals !== null) return refusals.map(packageRefusal);
+    return [{ rule: "install-catalog-rollback", subject: CATALOG_PACKAGE, sentence: NO_LATEST_SENTENCE }];
+  }
+  if (held === null || held.refusals.length === 0) return [];
+  return [packageRefusal(packCatalogRefusal((pack as ProviderPack).catalog as PackCatalog, held.refusals))];
 }
 
 /**
@@ -1980,11 +2207,11 @@ export async function catalog(argv: readonly string[], channel: InstallChannel):
     console.error(`${CATALOG_PREFIX}: ${parsed.report}: ${reportProblem}`);
     return 2;
   }
-  const found: { catalog: CatalogPin | null; rows: CatalogReportRow[]; refusals: RunRefusal[] } = {
-    catalog: null,
-    rows: [],
-    refusals: [],
-  };
+  const found: CatalogRecord = { catalog: null, isRead: false, problem: null, rows: [], refusals: [] };
+  const notRead = () =>
+    found.catalog === null
+      ? `${CATALOG_PREFIX} read no catalog`
+      : `${CATALOG_PREFIX} read no newer catalog than ${knownName(found.catalog)}, which the report lists`;
   let outcome: CatalogOutcome;
   let code: number;
   try {
@@ -1999,8 +2226,9 @@ export async function catalog(argv: readonly string[], channel: InstallChannel):
       code = 2;
     } else if (error instanceof RegistryReadError) {
       console.error(`${CATALOG_PREFIX}: ${error.message}`);
-      console.error(`${CATALOG_PREFIX} read no catalog`);
+      console.error(notRead());
       found.refusals.push({ rule: "install-registry", subject: error.url, sentence: error.reason });
+      found.problem = registryProblem(error.answer === null ? "no-answer" : "answered", error.answer);
       outcome = "registry-failed";
       code = 3;
     } else {
@@ -2010,21 +2238,22 @@ export async function catalog(argv: readonly string[], channel: InstallChannel):
   const report: CatalogReport = {
     schema: CATALOG_REPORT_SCHEMA,
     outcome,
-    catalog: found.catalog,
+    catalog: found.catalog === null ? null : catalogPin(found.catalog),
+    date: found.catalog?.provenAt?.toISOString() ?? null,
+    from: found.catalog?.origin ?? null,
+    studio: channel.own.version,
+    problem: found.problem,
     rows: found.rows,
     refusals: found.refusals,
     timing: { startedAt, durationMs: since(started) },
   };
   writeReportFile(parsed.report, report, readCatalogReport);
   if (code === 1) {
-    const last =
-      found.catalog === null
-        ? "read no catalog"
-        : `read and proved the catalog ${found.catalog.version}, and wrote no pack of it`;
-    printRefusals(found.refusals, `${CATALOG_PREFIX} ${last}`);
+    const unwritten = `${CATALOG_PREFIX} read and proved the catalog ${found.catalog?.version}, and wrote no pack of it`;
+    printRefusals(found.refusals, found.isRead ? unwritten : notRead());
   }
   if (code !== 0) return code;
-  console.log(`Catalog ${CATALOG_PACKAGE}@${found.catalog?.version} sequence ${found.catalog?.sequence}`);
+  console.log(`Catalog ${CATALOG_PACKAGE}@${report.catalog?.version} sequence ${report.catalog?.sequence}`);
   for (const row of found.rows) {
     const reasons = row.reasons.map((reason) => reason.rule).join(", ");
     console.log(`${row.name} ${row.version} ${row.installable ? "installable" : `not installable: ${reasons}`}`);
@@ -2033,20 +2262,11 @@ export async function catalog(argv: readonly string[], channel: InstallChannel):
   return 0;
 }
 
-/** Runs the installer with the environment's channel, the child admission being `admitProgram`; the exit code. */
-export function main(
-  argv: readonly string[],
-  admitProgram: string = fileURLToPath(new URL("./providers-admit.ts", import.meta.url)),
-): Promise<number> {
-  return install(argv, defaultChannel(admitProgram));
-}
-
-/** Runs the catalog command with the environment's channel, which admits nothing; the exit code. */
-export function catalogMain(argv: readonly string[]): Promise<number> {
-  return catalog(argv, defaultChannel(fileURLToPath(new URL("./providers-admit.ts", import.meta.url))));
-}
-
+// In a checkout: the built module (scripts/build-install-module.mjs) has an entry of its own, which carries `own`.
 if (import.meta.main) {
+  const { ownStudio } = await import("./own-studio.mjs");
   const argv = process.argv.slice(2);
-  process.exit(await (argv[0] === "catalog" ? catalogMain(argv.slice(1)) : main(argv)));
+  const own = ownStudio(fileURLToPath(new URL("..", import.meta.url)));
+  const channel = defaultChannel(fileURLToPath(new URL("./providers-admit.ts", import.meta.url)), own);
+  process.exit(await (argv[0] === "catalog" ? catalog(argv.slice(1), channel) : install(argv, channel)));
 }

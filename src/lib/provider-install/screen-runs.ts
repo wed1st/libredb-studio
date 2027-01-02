@@ -6,12 +6,12 @@
  * of what it needs as a pack (./kept-set.ts), and has a bounded time for what it asks of the registry.
  *
  * - `readCatalog`: `catalog --keep <scratch>/keep.json --registry-seconds 20`, the newest catalog verified as an install
- *   verifies it, never an older one than the store keeps, which is handed to it. A newer one is kept in the store.
- *   A read is kept five minutes per replica and concurrent readers share one run; a failed read is never kept: a
- *   deadline is 504 `catalog-timeout`, no readable report 502 `catalog-report-missing`, and a report of another outcome
- *   502 `catalog-<outcome>` with its refusals, Studio's installer text.
- * - `readKeptCatalog`: `catalog --from <pack> --offline`, the catalog the store keeps, for a removal or a revert while
- *   the registry does not answer; null without one. It is not kept for the next reader, who asks the registry again.
+ *   verifies it, never an older one than the store keeps, which is handed to it, or than the one Studio comes with. A
+ *   newer one is kept in the store. While the registry does not answer or its catalog is refused the newest of the others
+ *   is the answer, with what went wrong as `failure`: it lists the packages and lets a removal or a revert go on, which an
+ *   install does not. A read is kept five minutes per replica and concurrent readers share one run; one without the
+ *   registry's catalog is never kept, nor is a failure: a deadline is 504 `catalog-timeout`, no readable report 502 `catalog-report-missing`,
+ *   and a report of another outcome 502 `catalog-<outcome>` with its refusals, Studio's installer text.
  * - `runTrial`: `install --trial --set <scratch>/set.json --out <scratch>/set --keep <scratch>/keep.json
  *   --registry-seconds 100`, with `--grants` when the operator's grants file is set, so the trial meets the grants the
  *   boot will. A package Studio ships is in the set and in no pack, since the installer leaves it out. A report comes
@@ -32,13 +32,14 @@ import {
   installerEnvironment,
   reportAt,
 } from "./installer-child";
-import { catalogRow, handKept, type HandedPack, type KeptPackageStore, keepUsed, keptRows, packKept } from "./kept-set";
+import { catalogRows, handKept, type KeptPackageStore, keepUsed, keptRows, nameUnproven, packKept } from "./kept-set";
 import {
   type CatalogPin,
   type CatalogReport,
   type InstallReport,
   readCatalogReport,
   readInstallReport,
+  type RegistryProblem,
   type RunRefusal,
 } from "./report";
 import { runDirectory } from "./run-directory";
@@ -61,15 +62,25 @@ export interface ScreenRunDependencies {
   readonly store: () => Promise<KeptPackageStore>;
 }
 
-/** A verified catalog read, or why there is none. */
-export type CatalogRead =
-  | { readonly ok: true; readonly report: CatalogReport & { readonly catalog: CatalogPin }; readonly readAt: string }
-  | {
-      readonly ok: false;
-      readonly status: 502 | 504;
-      readonly reason: string;
-      readonly refusals: readonly RunRefusal[];
-    };
+/** Why a catalog read gave no catalog of the registry. */
+export interface CatalogFailure {
+  readonly ok: false;
+  readonly status: 502 | 504;
+  readonly reason: string;
+  readonly refusals: readonly RunRefusal[];
+}
+
+/** The newest catalog there is. */
+export interface KnownCatalogRead {
+  readonly ok: true;
+  readonly report: CatalogReport & { readonly catalog: CatalogPin };
+  readonly readAt: string;
+  /** What an install answers, where the registry gave none that can be used and the catalog is the newest of the others. */
+  readonly failure: (CatalogFailure & { readonly problem: RegistryProblem }) | null;
+}
+
+/** A catalog read. */
+export type CatalogRead = KnownCatalogRead | CatalogFailure;
 
 /** A trial's result. */
 export type TrialRun =
@@ -86,7 +97,7 @@ export type TrialRun =
   | { readonly kind: "no-report"; readonly ended: string; readonly stderr: string };
 
 interface RunsState {
-  kept?: { readonly read: CatalogRead & { readonly ok: true }; readonly at: number };
+  kept?: { readonly read: KnownCatalogRead; readonly at: number };
   pending?: Promise<CatalogRead>;
   trialRunning: boolean;
 }
@@ -132,63 +143,45 @@ function ended(run: InstallerChildRun): string {
   return run.signal === null ? `exit code ${run.code}` : `signal ${run.signal}`;
 }
 
-/** One catalog run with the arguments `argsOf` makes of what the store keeps, null for no run; see `readCatalog`. */
-async function runCatalog(
-  config: ProviderInstallConfig,
-  deps: ScreenRunDependencies,
-  argsOf: (given: HandedPack, keepFile: string) => readonly string[] | null,
-): Promise<CatalogRead | null> {
+/** One catalog run over what the store keeps; see `readCatalog`. */
+async function runCatalog(config: ProviderInstallConfig, deps: ScreenRunDependencies): Promise<CatalogRead> {
   return inScratch(config, deps, ".catalog-", async (scratch) => {
     const file = path.join(/* turbopackIgnore: true */ scratch, "catalog.json");
     const keepFile = path.join(/* turbopackIgnore: true */ scratch, "keep.json");
     const given = await handKept(deps.store, [], scratch, false);
-    const args = argsOf(given, keepFile);
-    if (args === null) return null;
     const run = await deps.runInstaller({
       installer: config.installer,
       command: "catalog",
-      args,
+      args: [
+        "--keep",
+        keepFile,
+        "--registry-seconds",
+        String(CATALOG_REGISTRY_SECONDS),
+        ...(given.pack === null ? [] : ["--from", given.pack.file]),
+      ],
       report: file,
       env: installerEnvironment(config.bundledDirectory, path.join(/* turbopackIgnore: true */ scratch, "tmp")),
     });
     const now = deps.now().toISOString();
-    await keepUsed(deps.store, keepFile, given, (pack) => [catalogRow(pack, now)]);
+    await keepUsed(deps.store, keepFile, given, (pack) => catalogRows(pack, now));
     const report = reportAt(file, readCatalogReport);
     if (report === null) {
       return run.timedOut
         ? { ok: false, status: 504, reason: "catalog-timeout", refusals: [] }
         : { ok: false, status: 502, reason: "catalog-report-missing", refusals: [] };
     }
-    if (report.outcome !== "read") {
-      return { ok: false, status: 502, reason: `catalog-${report.outcome}`, refusals: report.refusals };
-    }
-    // The reader holds a read report to a catalog.
+    nameUnproven(given, report.catalog);
+    const failure: CatalogFailure | null =
+      report.outcome === "read"
+        ? null
+        : { ok: false, status: 502, reason: `catalog-${report.outcome}`, refusals: report.refusals };
+    const { problem } = report;
+    // A run that only could not write its pack is no problem of the registry, and what it read is not kept.
+    if (failure !== null && (problem === null || report.catalog === null)) return failure;
+    // The reader holds a read report to a catalog, and one without a problem to no failure of the registry.
     const read = report as CatalogReport & { readonly catalog: CatalogPin };
-    return { ok: true, report: read, readAt: now };
+    return { ok: true, report: read, readAt: now, failure: failure && problem && { ...failure, problem } };
   });
-}
-
-/** The newest catalog of the registry and the store, read by the installer. */
-async function newestCatalog(config: ProviderInstallConfig, deps: ScreenRunDependencies): Promise<CatalogRead> {
-  const read = await runCatalog(config, deps, ({ pack }, keepFile) => [
-    "--keep",
-    keepFile,
-    "--registry-seconds",
-    String(CATALOG_REGISTRY_SECONDS),
-    ...(pack === null ? [] : ["--from", pack.file]),
-  ]);
-  return read as CatalogRead;
-}
-
-/** The catalog the store keeps, proven by the installer without the registry; null where it keeps none to use. */
-export async function readKeptCatalog(
-  config: ProviderInstallConfig,
-  deps: ScreenRunDependencies,
-): Promise<(CatalogRead & { readonly ok: true }) | null> {
-  const read = await runCatalog(config, deps, ({ pack }) =>
-    pack === null ? null : ["--from", pack.file, "--offline"],
-  );
-  return read?.ok === true ? read : null;
 }
 
 /** The newest verified catalog, kept five minutes; see the module's docblock. */
@@ -197,12 +190,12 @@ export async function readCatalog(config: ProviderInstallConfig, deps: ScreenRun
   const now = deps.now().getTime();
   if (runs.kept !== undefined && now - runs.kept.at < CATALOG_CACHE_MS) return runs.kept.read;
   if (runs.pending === undefined) {
-    runs.pending = newestCatalog(config, deps).finally(() => {
+    runs.pending = runCatalog(config, deps).finally(() => {
       runs.pending = undefined;
     });
   }
   const read = await runs.pending;
-  if (read.ok) runs.kept = { read, at: now };
+  if (read.ok && read.failure === null) runs.kept = { read, at: now };
   return read;
 }
 

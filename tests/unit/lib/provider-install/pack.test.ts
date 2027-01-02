@@ -9,6 +9,7 @@ import {
   PACK_ARCHIVES_CAP,
   PACK_FILE_CAP,
   packArchiveBytes,
+  type PackCatalog,
   type PackRefusal,
   packText,
   type ProviderPack,
@@ -69,29 +70,43 @@ describe("a pack the reader admits", () => {
     expect(admitted({ ...document(), packages: [] }).packages).toEqual([]);
     const unproven = document();
     unproven.catalog.proof = null;
-    expect(admitted(unproven).catalog.proof).toBeNull();
+    expect(admitted(unproven).catalog?.proof).toBeNull();
+  });
+
+  test("it may hold packages without a catalog, which is read back as it was written", () => {
+    const pack = admitted({ ...document(), catalog: null });
+    expect([pack.catalog, pack.packages.length]).toEqual([null, 2]);
+    expect(JSON.parse(packText(pack))).toEqual({ ...document(), catalog: null });
+    expect(packArchiveBytes(pack)).toBe(4);
   });
 });
 
 describe("a pack made of kept packages", () => {
-  test("is the pack where the reader takes it, and none for a catalog or a size it refuses", () => {
-    const { catalog, packages } = admitted(document());
+  test("is the pack where the reader takes it, without a catalog it refuses, and none for nothing or a size it refuses", () => {
+    const { catalog: held, packages } = admitted(document());
+    const catalog = held as PackCatalog;
     expect(usablePack(catalog, packages)).toEqual({ catalog, packages });
-    expect(usablePack({ ...catalog, integrity: "sha512-x" }, packages)).toBeNull();
-    expect(usablePack({ ...catalog, archive: "A" }, packages)).toBeNull();
+    expect(usablePack(catalog, [])).toEqual({ catalog, packages: [] });
+    for (const refused of [null, { ...catalog, integrity: "sha512-x" }, { ...catalog, archive: "A" }]) {
+      expect(usablePack(refused, packages)).toEqual({ catalog: null, packages });
+      expect(usablePack(refused, [])).toBeNull();
+    }
     const large = { ...packages[0]!, archive: zeros(Math.ceil(PACK_ARCHIVES_CAP / 2 / 3) * 3) };
     expect(usablePack(catalog, [large])).not.toBeNull();
     expect(usablePack(catalog, [large, large])).toBeNull();
   });
 
-  test("is none where its file would be over the bytes a pack file has, whatever fills it", () => {
-    const { catalog, packages } = admitted(document());
+  test("has no catalog where its file would be over the bytes a pack file has, whatever fills it", () => {
+    const { catalog: held, packages } = admitted(document());
+    const catalog = held as PackCatalog;
     const room = PACK_FILE_CAP - Buffer.byteLength(packText({ catalog: { ...catalog, proof: "" }, packages }));
     const withProof = (proof: string) => usablePack({ ...catalog, proof }, packages);
-    expect(withProof("x".repeat(room))).not.toBeNull();
-    expect(withProof("x".repeat(room + 1))).toBeNull();
+    const alone = { catalog: null, packages };
+    expect(withProof("x".repeat(room))?.catalog).not.toBeNull();
+    expect(withProof("x".repeat(room + 1))).toEqual(alone);
     // Two bytes for each character: the file is over the cap, its text has half as many characters.
-    expect(withProof("\u00e9".repeat(Math.floor(room / 2) + 1))).toBeNull();
+    expect(withProof("\u00e9".repeat(Math.floor(room / 2) + 1))).toEqual(alone);
+    expect(usablePack({ ...catalog, proof: "x".repeat(PACK_FILE_CAP) }, [])).toBeNull();
   });
 });
 

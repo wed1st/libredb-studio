@@ -7,14 +7,18 @@ import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { FailureNotice, Time } from "./screen-parts";
+import { FailureNotice } from "./screen-parts";
+import { catalogProblemSentence, dayInWords } from "@/lib/provider-host/not-loaded-sentences";
 import { BUNDLED_NAME_RULE } from "@/lib/provider-install/screen-sentences";
 import type { BundledInSet } from "@/lib/provider-install/screen";
-import type { CatalogAnswer, CatalogAnswerRow, Loadable, PlanRequestBody } from "./screen-types";
+import type { CatalogAnswer, CatalogAnswerRow, Loadable, PackageVersions, PlanRequestBody } from "./screen-types";
 
 /**
- * The newest provider catalog the installer verified (GET /api/admin/providers/catalog): one row per package, its version
- * picked from the catalog's own rows, newest first, so no version is typed by hand. Each row names what its action
+ * The newest provider catalog there is (GET /api/admin/providers/catalog): one row per package, its version
+ * picked from the catalog's own rows, newest first, so no version is typed by hand. The newest version that fits this
+ * Studio is picked first, and one above it that needs a newer Studio is named beside it. Above the rows stands the
+ * catalog's day, and what a reader has to know of it: that the registry did not give its own, and that it is old. Each row
+ * names what its action
  * plans: Install, Change to the picked version, or Remove a package the set holds. The packages that can be acted on
  * come first: the installable ones, then the ones the set holds, then the ones refused for a reason other than Studio
  * shipping them. A package Studio's bundled set holds is listed below them, in a section that starts collapsed, with the
@@ -67,6 +71,26 @@ function isBundled(rows: readonly CatalogAnswerRow[]): boolean {
 function actionRank(rows: readonly CatalogAnswerRow[]): number {
   if (rows.some(({ inSet }) => inSet !== null)) return 1;
   return rows.some(({ installable }) => installable) ? 0 : 2;
+}
+
+/** What the page says of the catalog: what the registry did in place of giving its own, its day, and that it is old. */
+function CatalogFacts({ catalog }: { catalog: CatalogAnswer["catalog"] }) {
+  const { version, sequence, date, from, problem, isOld } = catalog;
+  const of = date === null ? "" : ` of ${dayInWords(date)}`;
+  const cameWithStudio = from === "studio" && problem !== null;
+  const named = date === null ? `Provider catalog ${version}.` : `Provider catalog${of}.`;
+  const shipped = `This is the provider catalog that came with Studio${date === null ? "" : `,${of}`}.`;
+  return (
+    <div data-testid="provider-catalog-facts" className="space-y-1 text-xs text-fg-muted">
+      {problem !== null && (
+        <p className="text-warning" title={problem.sentence}>
+          {`${catalogProblemSentence(problem)} Installing needs it.`}
+        </p>
+      )}
+      <p title={`Version ${version}, sequence ${sequence}`}>{cameWithStudio ? shipped : named}</p>
+      {isOld && <p>It is older than 30 days, so it may not know newer versions and withdrawals.</p>}
+    </div>
+  );
 }
 
 function BundledRow({ name, version, engines }: { name: string; version: string | undefined; engines: string }) {
@@ -142,11 +166,13 @@ function HeldRow({
 
 function PackageRow({
   rows,
+  versionsHere,
   unlistedVersion,
   busy,
   onPlan,
 }: {
   rows: readonly CatalogAnswerRow[];
+  versionsHere: PackageVersions;
   /** The version the desired set holds of this package when the catalog no longer lists it, else null. */
   unlistedVersion: string | null;
   busy: boolean;
@@ -155,9 +181,8 @@ function PackageRow({
   const versions = [...rows].sort((a, b) => newestFirst(a.version, b.version));
   const held = versions.find((row) => row.inSet === "same");
   const inSet = versions.some((row) => row.inSet !== null);
-  const [picked, setPicked] = useState(
-    () => (held ?? versions.find((row) => row.installable) ?? (versions[0] as CatalogAnswerRow)).version,
-  );
+  const { fits, beyond } = versionsHere;
+  const [picked, setPicked] = useState(() => held?.version ?? fits ?? (versions[0] as CatalogAnswerRow).version);
   const row = versions.find((candidate) => candidate.version === picked) as CatalogAnswerRow;
   const { name } = row;
   let status: React.ReactNode = null;
@@ -195,6 +220,7 @@ function PackageRow({
         {unlistedVersion !== null && (
           <p className="mt-1 text-fg-muted">{`Version ${unlistedVersion} is in the set and no longer in the catalog.`}</p>
         )}
+        {beyond !== null && beyond.version !== picked && <p className="mt-1 text-fg-muted">{beyond.sentence}</p>}
         {row.reasons.length > 0 && (
           <ul className="mt-1 space-y-1 text-fg-muted">
             {row.reasons.map(({ rule, sentence }) => (
@@ -272,7 +298,8 @@ export function ProviderCatalogTable({
       />
     );
   }
-  const { catalog, readAt, rows, unlisted } = state.answer;
+  const { catalog, rows, packages, unlisted } = state.answer;
+  const versionsHere = new Map(packages.map((pkg) => [pkg.name, pkg]));
   const byName = new Map<string, CatalogAnswerRow[]>();
   for (const row of rows) byName.set(row.name, [...(byName.get(row.name) ?? []), row]);
   const names = [...byName.keys()].sort();
@@ -308,11 +335,7 @@ export function ProviderCatalogTable({
   return (
     <div className="space-y-3">
       <div className="flex items-center justify-between gap-3">
-        <p className="text-xs text-fg-muted">
-          {`Catalog ${catalog.version}, sequence ${catalog.sequence}, read at `}
-          <Time iso={readAt} />
-          {". The installer verified it as an install does."}
-        </p>
+        <CatalogFacts catalog={catalog} />
         <Button
           type="button"
           variant="outline"
@@ -356,6 +379,7 @@ export function ProviderCatalogTable({
                   <PackageRow
                     key={name}
                     rows={byName.get(name) as CatalogAnswerRow[]}
+                    versionsHere={versionsHere.get(name) as PackageVersions}
                     unlistedVersion={unlistedVersions.get(name) ?? null}
                     busy={busy}
                     onPlan={onPlan}

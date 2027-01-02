@@ -15,6 +15,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { gzipSync } from "node:zlib";
 import type { NpmRegistryKey } from "@/lib/provider-install/verify";
+import type { RunningStudio } from "../../scripts/providers-install";
 
 export const FIXTURES = path.join(import.meta.dir, "..", "fixtures", "provider-install");
 const REGISTRY = "https://registry.npmjs.org";
@@ -27,6 +28,20 @@ export const TEST_REGISTRY_KEY: NpmRegistryKey = {
   keyid: "SHA256:provider-install-test-key",
   key: publicKey.export({ format: "der", type: "spki" }).toString("base64"),
   expires: null,
+};
+
+/** A Studio whose own catalog is older than any other and holds no row, so that it judges nothing a test does not ask of it. */
+export const STUDIO_WITHOUT_CATALOG: RunningStudio = {
+  version: "2.10.0",
+  sdk: "0.23.0",
+  catalog: {
+    origin: "studio",
+    version: "1.0.1",
+    catalog: { sequence: 1, packages: {} },
+    integrity: `sha512-${"A".repeat(86)}==`,
+    needs: null,
+    provenAt: null,
+  },
 };
 
 /** The ustar header of a regular file `name` of `size` bytes. */
@@ -88,13 +103,18 @@ export function packageVersion(
   return { version, tarball: bytes, integrity: integrityOf(bytes) };
 }
 
-/** A catalog package version holding `catalogJson`, `catalog-<version>.json` unless given. */
-export function catalogVersion(version: string, catalogJson?: string): CatalogVersion {
+/** A catalog package version holding `catalogJson`, `catalog-<version>.json` unless given, and `extra` files by name. */
+export function catalogVersion(
+  version: string,
+  catalogJson?: string,
+  extra: Readonly<Record<string, string>> = {},
+): CatalogVersion {
   const files: Record<string, string> = {
     "package/package.json": `${JSON.stringify({ name: CATALOG, version })}\n`,
   };
   const text = catalogJson ?? readFileSync(path.join(FIXTURES, `catalog-${version}.json`), "utf8");
   if (text !== "") files["package/catalog.json"] = text;
+  for (const [name, body] of Object.entries(extra)) files[`package/${name}`] = body;
   const bytes = tarball(files);
   return { version, tarball: bytes, integrity: integrityOf(bytes) };
 }

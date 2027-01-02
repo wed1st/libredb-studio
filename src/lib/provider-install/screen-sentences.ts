@@ -23,3 +23,9 @@ export const INSTALL_UNAVAILABLE_SENTENCES: Readonly<Record<InstallUnavailableRe
  * (./package-rules.ts): the admin screen shows such a catalog row as bundled, not as refused.
  */
 export const BUNDLED_NAME_RULE = "install-bundled-name";
+
+/** What is so of a catalog whose needs are in a form this Studio does not know (./needs.ts). */
+export const UNKNOWN_FORM = "This provider catalog says what a version needs in a form this Studio does not know.";
+
+/** What a person reads of it where nothing beside it says what helps. */
+export const UNKNOWN_FORM_SENTENCE = `${UNKNOWN_FORM} Update Studio.`;

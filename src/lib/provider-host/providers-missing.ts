@@ -75,7 +75,7 @@ const inForm =
 
 const isEngineId = inForm(ENGINE_ID_FORM);
 /** Whether `text` is a day a reader can name. */
-export const isDate = (text: string): boolean => isText(text) && !Number.isNaN(Date.parse(text));
+const isDate = (text: string): boolean => isText(text) && !Number.isNaN(Date.parse(text));
 
 /** The refusals of one read. */
 class Refusals {

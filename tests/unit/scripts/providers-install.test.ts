@@ -35,8 +35,10 @@ import {
 } from "@/lib/provider-install/report";
 import { stagingDirectory } from "@/lib/provider-install/staging";
 import { readProviderTarball } from "@/lib/provider-install/tarball";
-import { PINNED_NPM_KEYS, verifyProvenance } from "@/lib/provider-install/verify";
+import type { KnownNeeds } from "@/lib/provider-install/needs";
+import { PINNED_NPM_KEYS, verifyCatalogSignature, verifyProvenance } from "@/lib/provider-install/verify";
 import { type AdmissionLimits, START_LIMITS } from "../../../scripts/providers-admit-each";
+import { ownStudio } from "../../../scripts/own-studio.mjs";
 import {
   ADMISSION_TIMEOUT_MS,
   catalog,
@@ -47,6 +49,7 @@ import {
   type RegistryFetch,
   RegistryReadError,
   registryFetch,
+  type RunningStudio,
   USAGE,
 } from "../../../scripts/providers-install";
 import { packageRow } from "../../helpers/package-catalog";
@@ -69,6 +72,7 @@ import {
   RECORDED_CATALOG,
   registryResponses,
   serve,
+  STUDIO_WITHOUT_CATALOG,
   TEST_REGISTRY_KEY,
   tarballUrl,
 } from "../../helpers/provider-install-registry";
@@ -78,6 +82,9 @@ const REPOSITORY_ROOT = path.resolve(import.meta.dir, "..", "..", "..");
 const ADMIT_PROGRAM = path.join(REPOSITORY_ROOT, "scripts", "providers-admit.ts");
 const TRUSTED_ROOT = path.join(REPOSITORY_ROOT, "src", "lib", "provider-install", "sigstore-trusted-root.json");
 const REDIS = "@libredb/provider-redis";
+
+/** What this checkout of Studio knows of itself, as a real run gets it. */
+const OWN = ownStudio(REPOSITORY_ROOT);
 
 const scratch = fs.realpathSync.native(scratchDirectory("libredb-providers-install-test-"));
 let counter = 0;
@@ -162,6 +169,22 @@ function writeSet(packages: readonly SetPackage[], catalog: CatalogVersion = CAT
   return file;
 }
 
+/** The catalog `version` with the row of `name` 0.1.4 changed by `change`. */
+function catalogRowChanged(name: string, change: Record<string, unknown>, version = "1.3.0"): CatalogVersion {
+  const document = JSON.parse(fs.readFileSync(path.join(FIXTURES, `catalog-${version}.json`), "utf8"));
+  Object.assign(document.packages[name]["0.1.4"], change);
+  return catalogVersion(version, JSON.stringify(document));
+}
+
+/** The day `signedInTest` answers. */
+const SIGNED_AT = new Date("2027-01-02T08:31:00.000Z");
+
+/** The real check, but for a catalog built here whose signature file is the word of this test for its own version. */
+const signedInTest: InstallChannel["catalogSignature"] = (signed, trust) =>
+  Buffer.from(signed.files.get("catalog.sigstore.json") ?? "").toString() === JSON.stringify({ signed: signed.version })
+    ? { provenAt: SIGNED_AT }
+    : verifyCatalogSignature(signed, trust);
+
 /** A channel over the offline registry: `responses` by URL, every URL read recorded in `reads`. */
 function channel(
   options: {
@@ -174,6 +197,7 @@ function channel(
     verifiedCatalogs?: readonly string[];
     built?: readonly string[];
     fetch?: RegistryFetch;
+    own?: RunningStudio;
   } = {},
 ): InstallChannel & { readonly reads: string[] } {
   const responses = options.responses ?? registryResponses([CATALOG_1_3_0, CATALOG_1_3_1], "1.3.0");
@@ -186,6 +210,8 @@ function channel(
     admissionTimeoutMs: options.admissionTimeoutMs ?? ADMISSION_TIMEOUT_MS,
     eachLimits: options.eachLimits ?? START_LIMITS,
     keys: [...PINNED_NPM_KEYS, TEST_REGISTRY_KEY],
+    own: options.own ?? STUDIO_WITHOUT_CATALOG,
+    catalogSignature: signedInTest,
     // A package built here has no provenance: its check passes for a catalog unless the case names the version in
     // `verifiedCatalogs`, whose provenance is then checked for real, and for a provider package named in `built`.
     provenance: (id, integrity, attestations, trust) =>
@@ -603,24 +629,21 @@ describe("an owned --out, which only this installer writes", () => {
 });
 
 describe("a set that is refused writes nothing", () => {
-  test("a native package, a state directory and a placeholder version are each refused by their named rules, together", async () => {
+  test("a native package, a state directory and a placeholder version are each refused by their catalog rows, together, and none is downloaded", async () => {
     const set = writeSet([
       { name: "@libredb/provider-db2", version: "0.1.4" },
       { name: "@libredb/provider-opcua", version: "0.1.4" },
       { name: REDIS, version: "0.0.0-stage" },
     ]);
     const out = fresh("out");
-    const result = await run(["--set", set, "--out", out]);
+    const over = channel();
+    const result = await run(["--set", set, "--out", out], over);
     expect(result.code).toBe(1);
+    expect(over.reads).toEqual([packumentOf(CATALOG_PACKAGE), tarballUrl(CATALOG_PACKAGE, "1.3.0")]);
     expect(result.err).toEqual([
-      "install-dependencies: @libredb/provider-db2@0.1.4: its package.json states optionalDependencies, and an installed package may depend on nothing",
-      "install-native: @libredb/provider-db2@0.1.4: its manifest declares a native addon (runtime.native), and only a bundled package may carry one",
       "install-native: @libredb/provider-db2@0.1.4: the catalog @libredb/provider-catalog@1.3.0 states a native addon for this version",
-      "install-state-directory: @libredb/provider-opcua@0.1.4: its manifest states a state directory (runtime.stateDirectory), which a package served from outside the distribution cannot be given",
       "install-state-directory: @libredb/provider-opcua@0.1.4: the catalog @libredb/provider-catalog@1.3.0 states a state directory for this version",
       `install-not-in-catalog: ${REDIS}@0.0.0-stage: the catalog @libredb/provider-catalog@1.3.0 holds no row for this version`,
-      `install-provenance: ${REDIS}@0.0.0-stage: the registry lists no attestations for this version`,
-      `install-trusted-publisher: ${REDIS}@0.0.0-stage: the registry states no GitHub trusted publisher for this version (_npmUser.trustedPublisher.id is undefined)`,
       "providers:install wrote nothing to --out",
     ]);
     expect(fs.existsSync(out)).toBe(false);
@@ -1208,7 +1231,32 @@ describe("the child admission", () => {
 
   test("a real run gives the child admission 30 s: about 40 times the 0.70 s it took over the 38 packages the installer can admit", () => {
     expect(ADMISSION_TIMEOUT_MS).toBe(30_000);
-    expect(defaultChannel("/admit.mjs").admissionTimeoutMs).toBe(ADMISSION_TIMEOUT_MS);
+    expect(defaultChannel("/admit.mjs", OWN).admissionTimeoutMs).toBe(ADMISSION_TIMEOUT_MS);
+  });
+
+  test("a real run belongs to this Studio, with the catalog it came with and the day that was signed", () => {
+    const { own } = defaultChannel("/admit.mjs", OWN);
+    expect(own).toMatchObject({
+      version: OWN.version,
+      sdk: OWN.sdk,
+      catalog: { origin: "studio", version: OWN.catalog.version, integrity: OWN.catalog.integrity },
+    });
+    expect(`1.${own.catalog.catalog.sequence}.0`).toBe(own.catalog.version);
+    expect(own.catalog.needs).toMatchObject({ baseline: expect.any(String) });
+    expect(own.catalog.provenAt?.getTime()).toBeGreaterThan(Date.parse("2027-01-01"));
+  });
+
+  test("a catalog of Studio's own that its readers refuse is a broken build, raised by the first refusal", () => {
+    const own = (file: "catalog.json" | "needs.json", text: string) => ({
+      ...OWN,
+      catalog: { ...OWN.catalog, files: { ...OWN.catalog.files, [file]: text } },
+    });
+    expect(() => defaultChannel("/admit.mjs", own("catalog.json", "{}"))).toThrow(
+      `the provider catalog ${OWN.catalog.version} this Studio came with is refused: catalog-`,
+    );
+    expect(() => defaultChannel("/admit.mjs", own("needs.json", "[]"))).toThrow(
+      "is refused: catalog-shape: /needs.json is wrong-type",
+    );
   });
 
   test("a child that ends with any other code is raised, and the staging directory is removed", async () => {
@@ -1398,23 +1446,23 @@ describe("a pack", () => {
     const forged = packed(catalogVersion("1.1.0", fs.readFileSync(path.join(FIXTURES, "catalog-1.3.0.json"), "utf8")));
     const other = packedRedis("0.1.1");
     // oxlint-disable-next-line typescript/no-explicit-any -- a pack is changed at any depth
-    const changes: [string, "install-pack" | "install-pack-catalog" | "install-not-kept", (pack: any) => void][] = [
-      ["the catalog's version", "install-pack-catalog", (pack) => (pack.catalog.version = "1.2.0")],
-      ["the catalog's integrity", "install-pack-catalog", (pack) => (pack.catalog.integrity = other.integrity)],
+    const changes: [string, "install-pack" | "install-not-in-catalog" | "install-not-kept", (pack: any) => void][] = [
+      ["the catalog's version", "install-not-in-catalog", (pack) => (pack.catalog.version = "1.2.0")],
+      ["the catalog's integrity", "install-not-in-catalog", (pack) => (pack.catalog.integrity = other.integrity)],
       [
         "a byte of the catalog's archive",
-        "install-pack-catalog",
+        "install-not-in-catalog",
         (pack) => (pack.catalog.archive = flipped(pack.catalog.archive, 200)),
       ],
       [
         "the catalog's archive and its integrity",
-        "install-pack-catalog",
+        "install-not-in-catalog",
         (pack) => Object.assign(pack.catalog, forged),
       ],
-      ["the catalog's proof, left out", "install-pack-catalog", (pack) => (pack.catalog.proof = null)],
+      ["the catalog's proof, left out", "install-not-in-catalog", (pack) => (pack.catalog.proof = null)],
       [
         "the proof of another package",
-        "install-pack-catalog",
+        "install-not-in-catalog",
         (pack) =>
           (pack.catalog.proof = JSON.parse(
             fs.readFileSync(path.join(FIXTURES, "attestations-provider-redis-0.1.4.json"), "utf8"),
@@ -1422,7 +1470,7 @@ describe("a pack", () => {
       ],
       [
         "a byte of the proof's statement",
-        "install-pack-catalog",
+        "install-not-in-catalog",
         (pack) => {
           const envelope = provenanceIn(pack).dsseEnvelope;
           envelope.payload = flipped(envelope.payload, 10);
@@ -1430,7 +1478,7 @@ describe("a pack", () => {
       ],
       [
         "a byte of the proof's signature",
-        "install-pack-catalog",
+        "install-not-in-catalog",
         (pack) => {
           const [signature] = provenanceIn(pack).dsseEnvelope.signatures;
           signature.sig = flipped(signature.sig, 20);
@@ -1439,7 +1487,7 @@ describe("a pack", () => {
       // The provenance check raises on these two: a certificate of a broken length, and no bundle at all.
       [
         "a byte of the proof's certificate",
-        "install-pack-catalog",
+        "install-not-in-catalog",
         (pack) => {
           const { certificate } = provenanceIn(pack).verificationMaterial;
           certificate.rawBytes = flipped(certificate.rawBytes, 2);
@@ -1447,7 +1495,7 @@ describe("a pack", () => {
       ],
       [
         "the name of a member of the proof",
-        "install-pack-catalog",
+        "install-not-in-catalog",
         (pack) => {
           pack.catalog.proof = JSON.parse(JSON.stringify(pack.catalog.proof).replaceAll('"bundle"', '"cundle"'));
         },
@@ -1506,7 +1554,7 @@ describe("a pack", () => {
       expect([online.code, online.err]).toEqual([0, []]);
       // Only what changed is asked for: the catalog alone, or the newest catalog's version and the package.
       expect(open.reads).toEqual(
-        rule === "install-pack-catalog"
+        rule === "install-not-in-catalog"
           ? [
               packumentOf(CATALOG_PACKAGE),
               tarballUrl(CATALOG_PACKAGE, "1.1.0"),
@@ -1531,18 +1579,27 @@ describe("a pack", () => {
     const offline = await run(["--set", set, "--out", fresh("out"), "--from", from, "--offline"], channel(registry));
     expect(offline).toEqual({
       code: 1,
-      out: [],
+      out: [
+        `providers:install: ${CATALOG_PACKAGE}@1.1.0: the pack's catalog is not proven (${why}), so it is not used`,
+        `providers:install: ${CATALOG_PACKAGE}@1.0.1: this Studio's own catalog is older than ${CATALOG_PACKAGE}@1.1.0, which the set was made with, so a withdrawal in between is not known`,
+      ],
       err: [
-        `install-pack-catalog: ${CATALOG_PACKAGE}@1.1.0: the pack's catalog is not proven (${why}), and --offline asks no registry`,
-        `install-not-kept: ${REDIS}@0.1.4: the pack does not hold it with the sha512 the set pins, and --offline asks no registry`,
+        `install-not-in-catalog: ${REDIS}@0.1.4: the catalog ${CATALOG_PACKAGE}@1.0.1 holds no row for this version`,
         "providers:install wrote nothing to --out",
       ],
     });
+    // A proven catalog names it, and the package is missing: that is what the run says then.
+    const unheld = writePack({ catalog: packedCatalog(RECORDED_CATALOG), packages: [] });
+    const gone = await run(["--set", set, "--out", fresh("out"), "--from", unheld, "--offline"], channel(registry));
+    expect(gone.err).toEqual([
+      `install-not-kept: ${REDIS}@0.1.4: the pack does not hold it with the sha512 the set pins, and --offline asks no registry`,
+      "providers:install wrote nothing to --out",
+    ]);
     const online = await run(["--set", set, "--out", fresh("out"), "--from", from], channel(registry));
     expect([online.code, online.out.slice(0, 2)]).toEqual([
       0,
       [
-        `providers:install: ${CATALOG_PACKAGE}@1.1.0: the pack's catalog is not proven (${why}), so the registry is asked for it`,
+        `providers:install: ${CATALOG_PACKAGE}@1.1.0: the pack's catalog is not proven (${why}), so it is not used`,
         `providers:install: ${REDIS}@0.1.4: the pack does not hold it with the sha512 the set pins, so the registry is asked for it`,
       ],
     ]);
@@ -1570,13 +1627,13 @@ describe("a pack", () => {
     expect(await attempt({ catalog: newer, packages: [] }, "1.3.0")).toEqual({
       code: 1,
       err: [withdrawn("1.3.1"), wrote],
-      reads: [packumentOf(CATALOG_PACKAGE), tarballUrl(CATALOG_PACKAGE, "1.3.0"), ...redisReads("0.1.1")],
+      reads: [packumentOf(CATALOG_PACKAGE), tarballUrl(CATALOG_PACKAGE, "1.3.0")],
     });
     // The registry's is the newer: the pack's does not hide what it withdraws, also not from a held package.
     expect(await attempt({ catalog: older, packages: [] }, "1.3.1")).toEqual({
       code: 1,
       err: [withdrawn("1.3.1"), wrote],
-      reads: [packumentOf(CATALOG_PACKAGE), tarballUrl(CATALOG_PACKAGE, "1.3.1"), ...redisReads("0.1.1")],
+      reads: [packumentOf(CATALOG_PACKAGE), tarballUrl(CATALOG_PACKAGE, "1.3.1")],
     });
     // A whole pack whose catalog withdraws the package refuses it without a request.
     for (const flags of [[], ["--offline"]]) {
@@ -1699,6 +1756,7 @@ describe("a pack", () => {
     ]);
   });
 
+  // The catalog rows say nothing of a state directory here, so the package's own files are what refuses it.
   test("a held package is judged by every rule a fetched one is: its files, its row, the bundled engines, the downgrade, the grants file and the admission", async () => {
     const opcua = fs.readFileSync(path.join(FIXTURES, "provider-opcua-0.1.4.tgz"));
     const shapeless = packageVersion("1.0.0", { "package.json": "{}\n" });
@@ -1723,11 +1781,12 @@ describe("a pack", () => {
       return { version, tarball, integrity: integrityOf(tarball) };
     };
     expect(
-      await refusals("@libredb/provider-opcua", { version: "0.1.4", tarball: opcua, integrity: integrityOf(opcua) }),
-    ).toEqual([
-      "install-state-directory: @libredb/provider-opcua@0.1.4",
-      "install-state-directory: @libredb/provider-opcua@0.1.4",
-    ]);
+      await refusals(
+        "@libredb/provider-opcua",
+        { version: "0.1.4", tarball: opcua, integrity: integrityOf(opcua) },
+        catalogRowChanged("@libredb/provider-opcua", { stateDirectory: false }),
+      ),
+    ).toEqual(["install-state-directory: @libredb/provider-opcua@0.1.4"]);
     expect(await refusals(ACME, shapeless, withShapeless)).toEqual([`install-contract: ${ACME}@1.0.0`]);
     const noTarball = {
       version: "1.0.0",
@@ -2177,7 +2236,7 @@ describe("a pack", () => {
     const names = ["a", "b", "c", "d", "e"].map((name) => `@libredb/provider-${name}`);
     const catalogAt = catalogWith(
       "1.3.0",
-      names.map((name) => [name, "acmelarge", large] as const),
+      [...names, "@libredb/provider-f"].map((name) => [name, "acmelarge", large] as const),
     );
     const set = () =>
       writeSet(
@@ -2225,6 +2284,380 @@ describe("a pack", () => {
       ]);
       expect(fs.existsSync(keep)).toBe(false);
     });
+  });
+});
+
+describe("a catalog that proves itself", () => {
+  const SIGNATURE = "catalog.sigstore.json";
+  const REDIS_SET = [{ name: REDIS, version: "0.1.4" }];
+  const packed = ({ version, integrity, tarball }: CatalogVersion) => ({
+    version,
+    integrity,
+    archive: Buffer.from(tarball).toString("base64"),
+  });
+  /** The catalog `version` with a signature file that `signedInTest` takes for the version `of`. */
+  const signed = (version: string, of = version) =>
+    catalogVersion(version, undefined, { [SIGNATURE]: JSON.stringify({ signed: of }) });
+  const writePack = (pack: ProviderPack) => {
+    const file = `${fresh("pack")}.json`;
+    fs.writeFileSync(file, packText(pack));
+    return file;
+  };
+  /** The catalog of `sequence`, 1.`sequence`.0, without a signature. */
+  const unsigned = (sequence: number) => {
+    const document = JSON.parse(fs.readFileSync(path.join(FIXTURES, "catalog-1.3.0.json"), "utf8"));
+    return catalogVersion(`1.${sequence}.0`, JSON.stringify({ ...document, sequence }));
+  };
+  /** The responses of `catalogAt`, whose packument says that npm has an attestations document for it. */
+  const attested = (catalogAt: CatalogVersion) =>
+    registryResponses([{ ...catalogAt, attestations: new TextEncoder().encode("{}") }], catalogAt.version);
+
+  test("is not asked npm's provenance for, and is kept with no proof beside it, which proves it again", async () => {
+    const catalogAt = signed("1.3.0");
+    const keep = `${fresh("keep")}.json`;
+    const over = channel({ responses: attested(catalogAt) });
+    const set = writeSet(REDIS_SET, catalogAt);
+    const first = await run(["--set", set, "--out", fresh("out"), "--keep", keep], over);
+    expect([first.code, first.err]).toEqual([0, []]);
+    expect(over.reads.slice(0, 2)).toEqual([packumentOf(CATALOG_PACKAGE), tarballUrl(CATALOG_PACKAGE, "1.3.0")]);
+    expect(over.reads).not.toContain(attestationsUrl(CATALOG_PACKAGE, "1.3.0"));
+    expect((readPack(fs.readFileSync(keep)) as ProviderPack).catalog).toEqual({ ...packed(catalogAt), proof: null });
+    const again = channel({ responses: new Map() });
+    const second = await run(["--set", set, "--out", fresh("out"), "--from", keep], again);
+    expect([second.code, second.err, again.reads]).toEqual([0, [], []]);
+  });
+
+  test("whose signature fails is refused from the registry and from a pack, though npm's provenance would pass it", async () => {
+    const catalogAt = signed("1.3.0", "1.2.0");
+    const over = channel({ responses: attested(catalogAt) });
+    const set = writeSet(REDIS_SET, catalogAt);
+    const result = await run(["--set", set, "--out", fresh("out")], over);
+    expect(result).toEqual({
+      code: 1,
+      out: [],
+      err: [
+        `install-catalog-signature: ${CATALOG_PACKAGE}@1.3.0: its ${SIGNATURE} does not prove it: the Sigstore bundle is malformed: undefined is not an object`,
+        "providers:install wrote nothing to --out",
+      ].map((line) => expect.stringContaining(line.split(": undefined")[0] as string)),
+    });
+    expect(over.reads).not.toContain(attestationsUrl(CATALOG_PACKAGE, "1.3.0"));
+    const from = writePack({ catalog: { ...packed(catalogAt), proof: { attestations: [] } }, packages: [] });
+    const offline = await run(["--set", set, "--out", fresh("out"), "--from", from, "--offline"], over);
+    expect(offline.out[0]).toStartWith(
+      `providers:install: ${CATALOG_PACKAGE}@1.3.0: the pack's catalog is not proven (its ${SIGNATURE} does not prove it: `,
+    );
+  });
+
+  test("whose signature file the check raises on is refused by name from the registry as from a pack, and the run has its report", async () => {
+    const raising: InstallChannel["catalogSignature"] = () => {
+      throw new Error("request past end of buffer");
+    };
+    const catalogAt = signed("1.3.0");
+    const over = { ...channel({ responses: attested(catalogAt) }), catalogSignature: raising };
+    const argv = ["--set", writeSet(REDIS_SET, catalogAt), "--out", fresh("out")];
+    const sentence = `its ${SIGNATURE} cannot be read: request past end of buffer`;
+    const report = `${fresh("report")}.json`;
+    const result = await run([...argv, "--report", report], over);
+    expect([result.code, result.err[0]]).toEqual([
+      1,
+      `install-catalog-signature: ${CATALOG_PACKAGE}@1.3.0: ${sentence}`,
+    ]);
+    expect(installReportAt(report).refusals.map(({ sentence: said }) => said)).toEqual([sentence]);
+  });
+
+  test("from the first signed sequence on a catalog without its signature is refused from every source, and the one before is not", async () => {
+    const [before, from75] = [unsigned(74), unsigned(75)];
+    const fine = channel({ responses: attested(before) });
+    // The stand-in provenance check passes both.
+    expect((await run(["--set", writeSet(REDIS_SET, before), "--out", fresh("out")], fine)).code).toBe(0);
+    expect(fine.reads).toContain(attestationsUrl(CATALOG_PACKAGE, "1.74.0"));
+    const over = channel({ responses: attested(from75) });
+    const set = writeSet(REDIS_SET, from75);
+    const refused = `install-catalog-signature: ${CATALOG_PACKAGE}@1.75.0: it holds no ${SIGNATURE}`;
+    expect((await run(["--set", set, "--out", fresh("out")], over)).err[0]).toBe(refused);
+    expect(over.reads).not.toContain(attestationsUrl(CATALOG_PACKAGE, "1.75.0"));
+    const pack = writePack({ catalog: { ...packed(from75), proof: {} }, packages: [] });
+    const offline = await run(["--set", set, "--out", fresh("out"), "--from", pack, "--offline"], over);
+    expect(offline.out[0]).toBe(
+      `providers:install: ${CATALOG_PACKAGE}@1.75.0: the pack's catalog is not proven (it holds no ${SIGNATURE}), so it is not used`,
+    );
+  });
+});
+
+describe("the catalog Studio comes with", () => {
+  const archive = (file: string) => fs.readFileSync(path.join(FIXTURES, file)).toString("base64");
+  const packedRedis = (version: string) => ({
+    name: REDIS,
+    version,
+    integrity: recordedIntegrity("redis", version),
+    archive: archive(`provider-redis-${version}.tgz`),
+  });
+  /** A Studio that comes with the recorded catalog `version` of `sequence`, with `needs`. */
+  const ownOf = (version: string, needs: KnownNeeds = null): RunningStudio => {
+    const document = JSON.parse(fs.readFileSync(path.join(FIXTURES, `catalog-${version}.json`), "utf8"));
+    const { catalog: none } = STUDIO_WITHOUT_CATALOG;
+    return { ...STUDIO_WITHOUT_CATALOG, catalog: { ...none, version, catalog: document, needs, provenAt: SIGNED_AT } };
+  };
+  const packOf = (catalogAt: CatalogVersion | null, packages: readonly string[], integrity?: string) => {
+    const file = `${fresh("pack")}.json`;
+    const held =
+      catalogAt === null
+        ? null
+        : {
+            version: catalogAt.version,
+            integrity: integrity ?? catalogAt.integrity,
+            archive: Buffer.from(catalogAt.tarball).toString("base64"),
+            proof: null,
+          };
+    fs.writeFileSync(file, packText({ catalog: held, packages: packages.map(packedRedis) }));
+    return file;
+  };
+
+  test.each([
+    ["is damaged", CATALOG_1_3_0, CATALOG_1_3_1.integrity],
+    ["is gone", null, undefined],
+    ["is older", CATALOG_1_3_0, undefined],
+  ])("judges a whole pack whose catalog %s, without a request, also in a start", async (_, held, stated) => {
+    for (const each of [[], ["--each"]]) {
+      const over = channel({ responses: new Map(), own: ownOf("1.3.1") });
+      const argv = ["--set", writeSet([{ name: REDIS, version: "0.1.4" }]), "--out", fresh("out")];
+      // oxlint-disable-next-line no-await-in-loop -- each run spies on the console, so they cannot overlap.
+      const result = await run([...argv, "--from", packOf(held, ["0.1.4"], stated), ...each], over);
+      expect([result.code, result.err, over.reads]).toEqual([0, [], []]);
+    }
+  });
+
+  test("withdraws a held package of a pack whose catalog is older, without a request", async () => {
+    const over = channel({ responses: new Map(), own: ownOf("1.3.1") });
+    const argv = ["--set", writeSet([{ name: REDIS, version: "0.1.1" }]), "--out", fresh("out")];
+    const result = await run([...argv, "--from", packOf(CATALOG_1_3_0, ["0.1.1"])], over);
+    expect([result.code, result.err[0], over.reads]).toEqual([
+      1,
+      `install-withdrawn: ${REDIS}@0.1.1: the catalog ${CATALOG_PACKAGE}@1.3.1 withdraws this version: superseded by 0.1.4 (advisory none)`,
+      [],
+    ]);
+  });
+
+  test("is not undone by a registry that answers an older one, and goes into no pack", async () => {
+    const over = channel({ responses: registryResponses([CATALOG_1_3_0], "1.3.0"), own: ownOf("1.3.1") });
+    const [keep, report] = [`${fresh("keep")}.json`, `${fresh("report")}.json`];
+    const set = (version: string) => writeSet([{ name: REDIS, version }]);
+    const old = await run(["--set", set("0.1.1"), "--out", fresh("out")], over);
+    expect(old.err[0]).toStartWith(`install-withdrawn: ${REDIS}@0.1.1: the catalog ${CATALOG_PACKAGE}@1.3.1 `);
+    const argv = ["--set", set("0.1.4"), "--out", fresh("out"), "--keep", keep, "--report", report];
+    const result = await run(argv, over);
+    expect([result.code, result.err, result.out[0]]).toEqual([
+      0,
+      [],
+      `providers:install: wrote the pack ${keep}: no catalog, packages: 1`,
+    ]);
+    expect(readPack(fs.readFileSync(keep))).toEqual({ catalog: null, packages: [packedRedis("0.1.4")] });
+    expect(installReportAt(report).catalog).toEqual({
+      pinned: { version: "1.3.0", sequence: 14 },
+      newest: { version: "1.3.1", sequence: 15 },
+    });
+  });
+
+  test("judges a set that pins it from a registry that is behind and does not have it yet, as a mirror may be", async () => {
+    const studio = ownOf("1.3.1");
+    const own = { ...studio, catalog: { ...studio.catalog, integrity: CATALOG_1_3_1.integrity } };
+    const over = channel({ responses: registryResponses([CATALOG_1_3_0], "1.3.0"), own });
+    const install = (pin: CatalogVersion, version = "0.1.4") =>
+      run(["--set", writeSet([{ name: REDIS, version }], pin), "--out", fresh("out")], over);
+    const result = await install(CATALOG_1_3_1);
+    expect([result.code, result.err]).toEqual([0, []]);
+    expect(over.reads.filter((url) => url === tarballUrl(CATALOG_PACKAGE, "1.3.1"))).toEqual([]);
+    expect((await install(CATALOG_1_3_1, "0.1.1")).err[0]).toStartWith(
+      `install-withdrawn: ${REDIS}@0.1.1: the catalog ${CATALOG_PACKAGE}@1.3.1 `,
+    );
+    // Other bytes of that version are not the catalog this Studio has, so the registry is asked for them.
+    const other = await install({ ...CATALOG_1_3_1, integrity: CATALOG_1_3_0.integrity });
+    expect([other.code, over.reads.at(-1)]).toEqual([3, tarballUrl(CATALOG_PACKAGE, "1.3.1")]);
+  });
+
+  test("as new as the one a set pins, makes no rollback of a registry that answers an older one", async () => {
+    const responses = registryResponses([CATALOG_1_3_0, CATALOG_1_3_1], "1.3.0");
+    const argv = () => ["--set", writeSet([{ name: REDIS, version: "0.1.4" }], CATALOG_1_3_1), "--out", fresh("out")];
+    expect((await run(argv(), channel({ responses }))).err[0]).toStartWith("install-catalog-rollback: ");
+    expect((await run(argv(), channel({ responses, own: ownOf("1.3.0") }))).err[0]).toStartWith(
+      "install-catalog-rollback: ",
+    );
+    const fine = await run(argv(), channel({ responses, own: ownOf("1.3.1") }));
+    expect([fine.code, fine.err]).toEqual([0, []]);
+  });
+
+  test("judges a start of kept packages without a request, also where the set pins a newer one, and a line names both", async () => {
+    const set = writeSet([{ name: REDIS, version: "0.1.4" }], CATALOG_1_3_1);
+    for (const held of [packOf(null, ["0.1.4"]), packOf(CATALOG_1_3_1, ["0.1.4"], CATALOG_1_3_0.integrity)]) {
+      const over = channel({ responses: new Map(), own: ownOf("1.3.0") });
+      // oxlint-disable-next-line no-await-in-loop -- each run spies on the console, so they cannot overlap.
+      const result = await run(["--set", set, "--out", fresh("out"), "--each", "--from", held], over);
+      expect([result.code, result.err, over.reads]).toEqual([0, [], []]);
+      expect(result.out).toContain(
+        `providers:install: ${CATALOG_PACKAGE}@1.3.0: this Studio's own catalog is older than ${CATALOG_PACKAGE}@1.3.1, which the set was made with, so a withdrawal in between is not known`,
+      );
+    }
+  });
+
+  test("judges a start that has nothing kept where the registry's is refused, older or not given, and a line says why", async () => {
+    const set = writeSet([{ name: REDIS, version: "0.1.4" }], CATALOG_1_3_1);
+    const judged = "so this Studio's own catalog 1.3.0 judges the set";
+    const cases: readonly (readonly [Parameters<typeof channel>[0], string, string | null])[] = [
+      [
+        { responses: registryResponses([CATALOG_1_3_1], "1.3.1"), verifiedCatalogs: ["1.3.1"] },
+        `${CATALOG_PACKAGE}@1.3.1: install-provenance: the registry lists no attestations for this version, ${judged}`,
+        null,
+      ],
+      [
+        { responses: registryResponses([CATALOG_1_3_0], "1.3.0") },
+        `${CATALOG_PACKAGE}@1.3.1: the set pins it, and the newest catalog of the registry and this Studio is 1.3.0, so a withdrawal in between is not known`,
+        null,
+      ],
+      [
+        { failing: packumentOf(CATALOG_PACKAGE) },
+        `${packumentOf(CATALOG_PACKAGE)}: the connection was reset, ${judged}`,
+        "install-not-fetched",
+      ],
+    ];
+    for (const [over, line, rule] of cases) {
+      const out = fresh("out");
+      // oxlint-disable-next-line no-await-in-loop -- each run spies on the console, so they cannot overlap.
+      const result = await run(["--set", set, "--out", out, "--each"], channel({ ...over, own: ownOf("1.3.0") }));
+      expect([result.code, readMissingFile(out).packages.map((pkg) => pkg.rule)]).toEqual([
+        0,
+        rule === null ? [] : [rule],
+      ]);
+      expect(result.out).toContain(`providers:install: ${line}`);
+    }
+  });
+
+  test("withdraws a version in an install by hand whose registry answers an older one than it, and a newer than the pinned", async () => {
+    const own = ownOf("1.3.1");
+    const withdrawn = { reason: "it lost writes", advisory: "GHSA-aaaa-bbbb-cccc" };
+    const document = structuredClone(own.catalog.catalog) as unknown as {
+      sequence: number;
+      packages: Record<string, Record<string, object>>;
+    };
+    document.sequence += 1;
+    Object.assign(document.packages[REDIS]?.["0.1.4"] as object, { withdrawn });
+    const catalog = { ...own.catalog, version: "1.4.0", catalog: document as unknown as typeof own.catalog.catalog };
+    const over = channel({
+      responses: registryResponses([CATALOG_1_3_0, CATALOG_1_3_1], "1.3.1"),
+      own: { ...own, catalog },
+    });
+    const result = await run(["--set", writeSet([{ name: REDIS, version: "0.1.4" }]), "--out", fresh("out")], over);
+    expect([result.code, result.err[0]]).toEqual([
+      1,
+      `install-withdrawn: ${REDIS}@0.1.4: the catalog ${CATALOG_PACKAGE}@1.4.0 withdraws this version: it lost writes (advisory GHSA-aaaa-bbbb-cccc)`,
+    ]);
+  });
+
+  test("is named in the refusal of a set that pins a newer one than any that is known", async () => {
+    const set = writeSet([{ name: REDIS, version: "0.1.4" }], { ...CATALOG_1_3_1, version: "1.4.0" });
+    const over = channel({ responses: registryResponses([CATALOG_1_3_0], "1.3.0"), own: ownOf("1.3.1") });
+    const result = await run(["--set", set, "--out", fresh("out"), "--from", packOf(null, ["0.1.4"])], over);
+    expect(result.err[0]).toBe(
+      `install-catalog-rollback: ${CATALOG_PACKAGE}@1.4.0: the set pins it, and the newest catalog of the registry, the pack and this Studio is 1.3.1`,
+    );
+  });
+
+  describe("what a version needs", () => {
+    const needs = (sdk: string, versions: Record<string, { sdk: string }> = { "0.1.4": { sdk } }) => ({
+      baseline: "0.23.0",
+      studio: [{ version: "99.0.0", sdk: "0.24.0" }],
+      packages: { [REDIS]: versions },
+    });
+    const NEEDED = `install-needs-newer-studio: ${REDIS}@0.1.4: 0.1.4 needs LibreDB Studio 99.0.0 or newer. This is 2.10.0.`;
+    const stated = (document: unknown) =>
+      catalogVersion("1.3.1", undefined, { "needs.json": JSON.stringify(document) });
+    const NEEDS = { schema: "libredb.provider-needs/1", ...needs("0.24.0") };
+
+    test("refuses a version that needs a newer Studio before anything of it is asked for, from a set made by hand too", async () => {
+      const catalogAt = stated(NEEDS);
+      const over = channel({ responses: registryResponses([catalogAt], "1.3.1") });
+      const argv = ["--set", writeSet([{ name: REDIS, version: "0.1.4" }], catalogAt), "--out", fresh("out")];
+      expect((await run(argv, over)).err).toEqual([NEEDED, "providers:install wrote nothing to --out"]);
+      expect(over.reads).toEqual([packumentOf(CATALOG_PACKAGE), tarballUrl(CATALOG_PACKAGE, "1.3.1")]);
+    });
+
+    test("leaves it out of a start from the catalog Studio comes with, held or not, and serves the others", async () => {
+      const over = channel({ responses: new Map(), own: ownOf("1.3.1", needs("0.24.0")) });
+      const out = fresh("out");
+      const set = writeSet([{ name: REDIS, version: "0.1.4" }]);
+      const result = await run(["--set", set, "--out", out, "--each", "--from", packOf(null, ["0.1.4"])], over);
+      expect([result.code, result.err, over.reads]).toEqual([0, [NEEDED], []]);
+      expect(readMissingFile(out).packages.map(({ rule, sentence }) => [rule, sentence])).toEqual([
+        ["install-needs-newer-studio", "0.1.4 needs LibreDB Studio 99.0.0 or newer. This is 2.10.0."],
+      ]);
+    });
+
+    test("is no refusal where this Studio has it, and a broken manifest of a version without a need is refused as broken", async () => {
+      const over = channel({ responses: new Map(), own: ownOf("1.3.1", needs("0.23.0")) });
+      const argv = (pkg: SetPackage) => ["--set", writeSet([pkg]), "--out", fresh("out")];
+      const fits = await run([...argv({ name: REDIS, version: "0.1.4" }), "--from", packOf(null, ["0.1.4"])], over);
+      expect([fits.code, fits.err]).toEqual([0, []]);
+      const name = "@libredb/provider-broken";
+      const files = sessionPackageFiles({ name, engine: "acmebroken" });
+      const broken = packageVersion("1.0.0", {
+        "package.json": `${JSON.stringify({ name, version: "1.0.0", type: "module" })}\n`,
+        ...files,
+        "libredb-provider.json": JSON.stringify({ ...JSON.parse(files["libredb-provider.json"] as string), later: 1 }),
+      });
+      const document = JSON.parse(fs.readFileSync(path.join(FIXTURES, "catalog-1.3.1.json"), "utf8"));
+      const row = { ...document.packages[REDIS]["0.1.4"], engines: ["acmebroken"], integrity: broken.integrity };
+      document.packages = { ...document.packages, [name]: { "1.0.0": row } };
+      const withNeeds = catalogVersion("1.3.1", JSON.stringify(document), { "needs.json": JSON.stringify(NEEDS) });
+      const responses = registryResponses([withNeeds], "1.3.1");
+      serve(responses, name, [broken], "1.0.0");
+      const set = writeSet([{ name, version: "1.0.0", integrity: broken.integrity }], withNeeds);
+      const result = await run(["--set", set, "--out", fresh("out")], channel({ responses, built: [name] }));
+      expect(result.err[0]).toStartWith(`install-admission: ${name}@1.0.0: `);
+      expect(result.err[0]).toContain("PROVIDER_SCHEMA_INVALID");
+    });
+
+    test("in a form this Studio does not know refuses a new package and lets a held one go on; a broken form refuses the catalog", async () => {
+      const unknown = stated({ schema: "libredb.provider-needs/2" });
+      const over = channel({ responses: registryResponses([unknown], "1.3.1") });
+      const argv = ["--set", writeSet([{ name: REDIS, version: "0.1.4" }], unknown), "--out", fresh("out")];
+      expect((await run(argv, over)).err[0]).toBe(
+        `install-needs-newer-studio: ${REDIS}@0.1.4: This provider catalog says what a version needs in a form this Studio does not know. Update Studio.`,
+      );
+      expect(over.reads).not.toContain(tarballUrl(REDIS, "0.1.4"));
+      const held = await run([...argv.slice(0, 3), fresh("out"), "--from", packOf(unknown, ["0.1.4"])], over);
+      expect([held.code, held.err]).toEqual([0, []]);
+      const broken = stated({ ...NEEDS, baseline: 1 });
+      const refused = await run(
+        ["--set", writeSet([{ name: REDIS, version: "0.1.4" }], broken), "--out", fresh("out")],
+        channel({ responses: registryResponses([broken], "1.3.1") }),
+      );
+      expect(refused.err[0]).toBe(`catalog-shape: ${CATALOG_PACKAGE}@1.3.1: /needs.json/baseline is wrong-type`);
+    });
+
+    test("keeps a version out of what a withdrawn one is replaced by", async () => {
+      const replacementUnder = async (sdk: string) => {
+        const out = fresh("out");
+        const over = channel({ responses: new Map(), own: ownOf("1.3.1", needs(sdk)) });
+        const set = writeSet([{ name: REDIS, version: "0.1.1" }]);
+        await run(["--set", set, "--out", out, "--each", "--from", packOf(null, ["0.1.1"])], over);
+        return readMissingFile(out).packages.map(({ rule, about }) => [rule, about.replacement]);
+      };
+      expect(await replacementUnder("0.23.0")).toEqual([["install-withdrawn", "0.1.4"]]);
+      expect(await replacementUnder("0.24.0")).toEqual([["install-withdrawn", undefined]]);
+    });
+  });
+
+  test("gives its day to a package it does not have", async () => {
+    const out = fresh("out");
+    const over = channel({ failing: packumentOf(CATALOG_PACKAGE), own: ownOf("1.3.1") });
+    const integrity = recordedIntegrity("redis", "0.1.4");
+    const set = writeSet([
+      { name: "@libredb/provider-later", version: "1.0.0", integrity },
+      { name: REDIS, version: "0.1.4" },
+    ]);
+    await run(["--set", set, "--out", out, "--each", "--from", packOf(null, ["0.1.4"])], over);
+    expect(readMissingFile(out).packages.map(({ rule, about }) => [rule, about])).toEqual([
+      ["install-not-in-catalog", { date: SIGNED_AT.toISOString() }],
+    ]);
   });
 });
 
@@ -2279,7 +2712,7 @@ describe("the time all registry reads have together, --registry-seconds", () => 
       expect(installReportAt(report).outcome).toBe("registry-failed");
       expect(fs.existsSync(out)).toBe(false);
       const kept = readPack(fs.readFileSync(keep)) as ProviderPack;
-      expect([kept.catalog.integrity, kept.packages]).toEqual([RECORDED_CATALOG.integrity, []]);
+      expect([kept.catalog?.integrity, kept.packages]).toEqual([RECORDED_CATALOG.integrity, []]);
     } finally {
       registry.close();
     }
@@ -2437,21 +2870,25 @@ describe("a trial, --trial", () => {
   });
 
   test("a trial the rules refuse exits 1 and its report holds every refusal, each package's outcome and the facts read", async () => {
-    const set = writeSet([
-      { name: "@libredb/provider-db2", version: "0.1.4" },
-      { name: REDIS, version: "0.1.4" },
-    ]);
+    // The catalog's row says nothing of the native addon, so the package is read and its own files are what refuses it.
+    const silent = catalogRowChanged("@libredb/provider-db2", { native: false });
+    const set = writeSet(
+      [
+        { name: "@libredb/provider-db2", version: "0.1.4" },
+        { name: REDIS, version: "0.1.4" },
+      ],
+      silent,
+    );
     const report = `${fresh("report")}.json`;
-    const result = await run(["--set", set, "--out", fresh("out"), "--trial", "--report", report]);
+    const result = await run(
+      ["--set", set, "--out", fresh("out"), "--trial", "--report", report],
+      channel({ responses: registryResponses([silent], "1.3.0") }),
+    );
     expect(result.code).toBe(1);
     const read = installReportAt(report);
     expect([read.mode, read.outcome, read.timing.admissionMs]).toEqual(["trial", "refused", null]);
     expect(lines(read.refusals)).toEqual(result.err.slice(0, -1));
-    expect(read.refusals.map((refusal) => refusal.rule)).toEqual([
-      "install-dependencies",
-      "install-native",
-      "install-native",
-    ]);
+    expect(read.refusals.map((refusal) => refusal.rule)).toEqual(["install-dependencies", "install-native"]);
     expect(read.packages.map((pkg) => [pkg.name, pkg.outcome, pkg.engines, pkg.native, pkg.ungrantedEngines])).toEqual([
       ["@libredb/provider-db2", "refused", ["db2"], true, null],
       [REDIS, "passed", ["redis"], false, null],
@@ -2646,6 +3083,11 @@ describe("the report, --report", () => {
 });
 
 describe("the catalog command, providers catalog", () => {
+  /** Studio's own catalog of a channel here, as the report names it, and the line of a run that read no newer one. */
+  const OWN_PIN = { version: "1.0.1", sequence: 1, integrity: STUDIO_WITHOUT_CATALOG.catalog.integrity };
+  const NO_NEWER =
+    "providers:catalog read no newer catalog than this Studio's own catalog 1.0.1, which the report lists";
+
   /** Runs the catalog command; answers its exit code and every line it printed. */
   async function catalogRun(
     argv: readonly string[],
@@ -2705,6 +3147,48 @@ describe("the catalog command, providers catalog", () => {
     expect(over.reads).toEqual([packumentOf(CATALOG_PACKAGE), tarballUrl(CATALOG_PACKAGE, "1.3.1")]);
   });
 
+  test("the report says where the catalog came from, its day, this Studio and the Studio each version needs", async () => {
+    const needs = {
+      schema: "libredb.provider-needs/1",
+      baseline: "0.23.0",
+      studio: [{ version: "99.0.0", sdk: "0.24.0" }],
+      packages: { [REDIS]: { "0.1.4": { sdk: "0.24.0" }, "0.1.0": { sdk: "0.25.0" } } },
+    };
+    const signed = JSON.stringify({ signed: "1.3.1" });
+    const files = { "needs.json": JSON.stringify(needs), "catalog.sigstore.json": signed };
+    const at = catalogVersion("1.3.1", undefined, files);
+    const stated = async (argv: readonly string[], over: InstallChannel) => {
+      const report = `${fresh("report")}.json`;
+      await catalogRun(["--report", report, ...argv], over);
+      const { from, date, studio, rows } = catalogReportAt(report);
+      return { from, date, studio, needs: rows.filter((row) => row.needs !== null) };
+    };
+    const day = SIGNED_AT.toISOString();
+    const read = await stated([], channel({ responses: registryResponses([at], "1.3.1") }));
+    expect([read.from, read.date, read.studio]).toEqual(["registry", day, "2.10.0"]);
+    expect(read.needs.map((row) => [row.version, row.needs, row.reasons])).toEqual([
+      [
+        "0.1.4",
+        { studio: "99.0.0" },
+        [
+          {
+            rule: "install-needs-newer-studio",
+            sentence: "0.1.4 needs LibreDB Studio 99.0.0 or newer. This is 2.10.0.",
+          },
+        ],
+      ],
+      [
+        "0.1.0",
+        { studio: null },
+        [{ rule: "install-needs-newer-studio", sentence: "0.1.0 needs a newer LibreDB Studio than 2.10.0." }],
+      ],
+    ]);
+    const closed = () => channel({ failing: packumentOf(CATALOG_PACKAGE) });
+    expect(await stated(["--from", catalogPack(at)], closed())).toMatchObject({ from: "kept", date: day });
+    // The test Studio's own catalog states no time.
+    expect(await stated([], closed())).toMatchObject({ from: "studio", date: null, needs: [] });
+  });
+
   test("a row is installable when no rule refuses it, and a bundled name and a contract are named", async () => {
     const report = `${fresh("report")}.json`;
     const text = fs.readFileSync(path.join(FIXTURES, "catalog-1.3.0.json"), "utf8");
@@ -2728,7 +3212,7 @@ describe("the catalog command, providers catalog", () => {
     ]);
   });
 
-  test("a newest catalog that fails a check is refused, exit 1, with its refusals in the report and no rows", async () => {
+  test("a newest catalog that fails a check is refused, exit 1, with its refusals in the report beside the rows of Studio's own", async () => {
     const responses = registryResponses([CATALOG_1_3_0, CATALOG_1_3_1], "1.3.1");
     const packument = JSON.parse(new TextDecoder().decode(responses.get(packumentOf(CATALOG_PACKAGE))));
     packument.versions["1.3.1"].dist.signatures = [];
@@ -2737,9 +3221,10 @@ describe("the catalog command, providers catalog", () => {
     const result = await catalogRun(["--report", report], channel({ responses }));
     expect(result.code).toBe(1);
     const read = catalogReportAt(report);
-    expect([read.outcome, read.catalog, read.rows]).toEqual(["refused", null, []]);
+    expect([read.outcome, read.catalog, read.rows]).toEqual(["refused", OWN_PIN, []]);
     expect(read.refusals[0]?.rule).toBe("install-registry-signature");
-    expect(result.err).toEqual([...lines(read.refusals), "providers:catalog read no catalog"]);
+    expect(read.problem).toEqual({ registry: "registry.npmjs.org", kind: "refused", answer: null });
+    expect(result.err).toEqual([...lines(read.refusals), NO_NEWER]);
     const untagged = registryResponses([CATALOG_1_3_0], "1.3.0");
     const tagless = JSON.parse(new TextDecoder().decode(untagged.get(packumentOf(CATALOG_PACKAGE))));
     tagless["dist-tags"] = {};
@@ -2798,17 +3283,21 @@ describe("the catalog command, providers catalog", () => {
     const result = await catalogRun(["--report", refused, "--from", catalogPack(CATALOG_1_3_1), "--offline"], over);
     expect(result).toEqual({
       code: 1,
-      out: [],
+      out: [
+        `providers:catalog: ${CATALOG_PACKAGE}@1.3.1: the pack's catalog is not proven (the registry lists no attestations for this version), so it is not used`,
+      ],
       err: [
         `install-pack-catalog: ${CATALOG_PACKAGE}@1.3.1: the pack's catalog is not proven (the registry lists no attestations for this version), and --offline asks no registry`,
-        "providers:catalog read no catalog",
+        NO_NEWER,
       ],
     });
-    expect(catalogReportAt(refused).outcome).toBe("refused");
+    expect([catalogReportAt(refused).outcome, catalogReportAt(refused).problem]).toEqual(["refused", null]);
     const notPack = `${fresh("pack")}.json`;
     fs.writeFileSync(notPack, "[]");
-    const shape = await catalogRun(["--report", `${fresh("report")}.json`, "--from", notPack], over);
+    const unread = `${fresh("report")}.json`;
+    const shape = await catalogRun(["--report", unread, "--from", notPack], over);
     expect([shape.code, shape.err[0], over.reads]).toEqual([1, `install-pack: ${notPack}:  is wrong-type`, []]);
+    expect(catalogReportAt(unread).problem).toBeNull();
   });
 
   test("with an unproven --from it asks the registry and says why, and a --keep file that exists or a registry out of time stops it", async () => {
@@ -2817,7 +3306,7 @@ describe("the catalog command, providers catalog", () => {
     const unproven = await catalogRun(["--report", report, "--from", catalogPack(CATALOG_1_3_1)], over);
     expect([unproven.code, unproven.out[0], catalogReportAt(report).catalog?.version]).toEqual([
       0,
-      `providers:catalog: ${CATALOG_PACKAGE}@1.3.1: the pack's catalog is not proven (the registry lists no attestations for this version), so the registry is asked for it`,
+      `providers:catalog: ${CATALOG_PACKAGE}@1.3.1: the pack's catalog is not proven (the registry lists no attestations for this version), so it is not used`,
       "1.3.0",
     ]);
     const stopped = `${fresh("report")}.json`;
@@ -2852,9 +3341,30 @@ describe("the catalog command, providers catalog", () => {
     expect(failed.code).toBe(3);
     expect(failed.err).toEqual([
       `providers:catalog: ${packumentOf(CATALOG_PACKAGE)}: the connection was reset`,
-      "providers:catalog read no catalog",
+      NO_NEWER,
     ]);
-    expect(catalogReportAt(failing).outcome).toBe("registry-failed");
+    const listed = catalogReportAt(failing);
+    expect([listed.outcome, listed.catalog, listed.rows]).toEqual(["registry-failed", OWN_PIN, []]);
+    expect(listed.problem).toEqual({ registry: "registry.npmjs.org", kind: "no-answer", answer: null });
+    const answered = `${fresh("report")}.json`;
+    const fetch: RegistryFetch = async (url) => {
+      throw new RegistryReadError(url, "the registry answered HTTP 500", "HTTP 500");
+    };
+    expect((await catalogRun(["--report", answered], channel({ fetch }))).code).toBe(3);
+    expect(catalogReportAt(answered).problem).toEqual({
+      registry: "registry.npmjs.org",
+      kind: "answered",
+      answer: "HTTP 500",
+    });
+    // What a pack or Studio knows is listed all the same, with why it may not be the newest.
+    const known = `${fresh("report")}.json`;
+    const from = ["--from", catalogPack(CATALOG_1_3_1)];
+    const pack = await catalogRun(["--report", known, ...from], channel({ failing: packumentOf(CATALOG_PACKAGE) }));
+    expect([pack.code, pack.err[1]]).toEqual([
+      3,
+      "providers:catalog read no newer catalog than the pack's catalog 1.3.1, which the report lists",
+    ]);
+    expect([catalogReportAt(known).catalog?.version, catalogReportAt(known).rows.length]).toEqual(["1.3.1", 5]);
     const unset = `${fresh("report")}.json`;
     expect((await catalogRun(["--report", unset], channel({ bundled: "relative" }))).code).toBe(2);
     expect(catalogReportAt(unset).outcome).toBe("invocation-failed");
@@ -3283,15 +3793,13 @@ describe("an install of a start, --each", () => {
     fs.writeFileSync(grants, "[");
     const unreadable = await start({ set, catalog, pack: packOf(catalog, set), flags: ["--grants", grants] });
     expect([unreadable.code, unreadable.report.refusals.map(({ rule }) => rule)]).toEqual([1, ["install-grants"]]);
-    const noCatalog = await start({ set, catalog, pack: null });
-    expect([noCatalog.code, noCatalog.report.outcome]).toEqual([3, "registry-failed"]);
     const eachLimits = { ...START_LIMITS, laterRunsMs: 0 };
     const unfinished = await start({ set, catalog, pack: packOf(catalog, set) }, registry(null, { eachLimits }));
     expect([unfinished.code, unfinished.report.refusals.map(({ rule }) => rule)]).toEqual([
       1,
       ["install-admission-ended", "install-admission-ended", "install-admission-unfinished"],
     ]);
-    expect([unreadable, noCatalog, unfinished].map(({ isWritten }) => isWritten)).toEqual([false, false, false]);
+    expect([unreadable, unfinished].map(({ isWritten }) => isWritten)).toEqual([false, false]);
     expect(unfinished.report.packages.map(({ outcome }) => outcome)).toEqual(["refused", "refused", "passed"]);
     expect(leftovers(scratch)).toEqual([]);
   });

@@ -62,6 +62,7 @@ export function catalogRow(
       withdrawn: null,
       review: null,
     },
+    needs: null,
     installable: reasons.length === 0,
     reasons,
   };
@@ -73,6 +74,10 @@ export function catalogReport(): Record<string, unknown> {
     schema: CATALOG_REPORT_SCHEMA,
     outcome: "read",
     catalog: CATALOG_PIN,
+    date: "2026-12-10T08:30:00.000Z",
+    from: "registry",
+    studio: "2.10.0",
+    problem: null,
     rows: [
       catalogRow(REDIS, "0.1.4", integrity("R")),
       catalogRow(REDIS, "0.1.1", integrity("Q")),

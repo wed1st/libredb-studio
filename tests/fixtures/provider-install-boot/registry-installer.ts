@@ -8,8 +8,14 @@ import * as fs from "node:fs";
 import path from "node:path";
 import { CATALOG_PACKAGE } from "@/lib/provider-install/package-rules";
 import { PINNED_NPM_KEYS, verifyProvenance } from "@/lib/provider-install/verify";
+import { ownStudio } from "../../../scripts/own-studio.mjs";
 import { defaultChannel, install, RegistryReadError } from "../../../scripts/providers-install";
-import { catalogVersion, registryResponses, TEST_REGISTRY_KEY } from "../../helpers/provider-install-registry";
+import {
+  catalogVersion,
+  registryResponses,
+  STUDIO_WITHOUT_CATALOG,
+  TEST_REGISTRY_KEY,
+} from "../../helpers/provider-install-registry";
 import { serveThree, THREE_CATALOG } from "../../helpers/three-packages";
 
 const ROOT = path.resolve(import.meta.dir, "..", "..", "..");
@@ -22,7 +28,8 @@ if (isOfThree) serveThree(responses);
 
 process.exit(
   await install(argv, {
-    ...defaultChannel(path.join(ROOT, "scripts", "providers-admit.ts")),
+    ...defaultChannel(path.join(ROOT, "scripts", "providers-admit.ts"), ownStudio(ROOT)),
+    own: STUDIO_WITHOUT_CATALOG,
     keys: [...PINNED_NPM_KEYS, TEST_REGISTRY_KEY],
     provenance: (id, integrity, attestations, trust) =>
       id.name === CATALOG_PACKAGE || isOfThree ? null : verifyProvenance(id, integrity, attestations, trust),

@@ -18,6 +18,7 @@ import {
   compareVersions,
   downgradeRefusal,
   INSTALL_CONTRACT,
+  engineRefusal,
   type InstallRefusal,
   type PackageFacts,
   packageFacts,
@@ -244,12 +245,20 @@ describe("the catalog rows", () => {
     ]);
   });
 
-  test("the tarball's own facts are cross-checked against the row: engines, native and state directory", () => {
+  test("the manifest's engines are those the row states, in any order", () => {
     const row = PINNED.catalog.packages[REDIS.name]?.["0.1.4"] as CatalogRow;
-    expect(rowRefusals(REDIS, CLEAN, row, "1.3.0")).toEqual([]);
-    const lying = { ...row, engines: ["redis", "valkey"], native: true, stateDirectory: true };
-    expect(rowRefusals(REDIS, CLEAN, lying, "1.3.0").map(formatRefusal)).toEqual([
+    expect(engineRefusal(REDIS, ["redis"], row, "1.3.0")).toBeNull();
+    const lying = { ...row, engines: ["valkey", "redis"] };
+    expect(engineRefusal(REDIS, ["redis", "valkey"], lying, "1.3.0")).toBeNull();
+    expect(formatRefusal(engineRefusal(REDIS, ["redis"], lying, "1.3.0") as InstallRefusal)).toBe(
       "install-not-in-catalog: @libredb/provider-redis@0.1.4: the catalog @libredb/provider-catalog@1.3.0 states the engines redis, valkey, and the manifest serves redis",
+    );
+  });
+
+  test("a row stating a native addon or a state directory is refused before the package is read", () => {
+    const row = PINNED.catalog.packages[REDIS.name]?.["0.1.4"] as CatalogRow;
+    expect(rowRefusals(REDIS, row, "1.3.0")).toEqual([]);
+    expect(rowRefusals(REDIS, { ...row, native: true, stateDirectory: true }, "1.3.0").map(formatRefusal)).toEqual([
       "install-native: @libredb/provider-redis@0.1.4: the catalog @libredb/provider-catalog@1.3.0 states a native addon for this version",
       "install-state-directory: @libredb/provider-redis@0.1.4: the catalog @libredb/provider-catalog@1.3.0 states a state directory for this version",
     ]);

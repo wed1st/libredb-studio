@@ -33,7 +33,8 @@ import {
   type InstallerChildRun,
   runInstallerChild,
 } from "@/lib/provider-install/installer-child";
-import { PACK_FILE_CAP } from "@/lib/provider-install/pack";
+import { PACK_FILE_CAP, type PackCatalog, type ProviderPack, readPack } from "@/lib/provider-install/pack";
+import { kindOf } from "@/lib/provider-host/not-loaded";
 import { INSTALL_REPORT_SCHEMA } from "@/lib/provider-install/report";
 import type { NewestSet } from "@/lib/provider-install/stored-set";
 import { choiceDocument, providerSetDigest } from "@/lib/provider-install/set";
@@ -123,17 +124,26 @@ function recordingRunner(answer: (request: InstallerChildRequest) => Partial<Ins
   return { requests, runInstaller };
 }
 
+/** The version of the newest catalog a run judged by: the one it wrote for `--keep`, else the one it was handed. */
+function judgedBy(request: InstallerChildRequest): string {
+  const kept = flag(request, "--keep") as string;
+  const written = fs.existsSync(kept) ? (readPack(fs.readFileSync(kept)) as ProviderPack).catalog : null;
+  return (written ?? handedPack(request)?.catalog)?.version ?? "1.1.0";
+}
+
 /**
  * A runner that installs: it creates `--out` with a lock and writes a written report for `--set`'s digest, stating
- * `packages`.
+ * `packages` and the catalog `newest` answers.
  */
-function installingRunner(packages: readonly unknown[] = []) {
+function installingRunner(packages: readonly unknown[] = [], newest = judgedBy) {
   return recordingRunner((request) => {
     const out = flag(request, "--out") as string;
     fs.mkdirSync(out);
     fs.writeFileSync(path.join(out, "providers.lock.json"), '{"lockVersion":2,"entries":[]}\n');
     const digest = providerSetDigest(JSON.parse(fs.readFileSync(flag(request, "--set") as string, "utf8")));
-    fs.writeFileSync(request.report, JSON.stringify({ ...report(digest), packages }));
+    const judging = { version: newest(request), sequence: 1 };
+    const catalog = { pinned: judging, newest: judging };
+    fs.writeFileSync(request.report, JSON.stringify({ ...report(digest), catalog, packages }));
     return { stdout: `${digest}\n` };
   });
 }
@@ -762,6 +772,11 @@ describe("the packages the store keeps", () => {
   const CHANGED = "A kept provider package is missing or changed, so it is downloaded again";
   const UNREAD = "The kept provider packages could not be read, so they are downloaded";
   const NOT_KEPT = "The downloaded provider packages may not have been kept, so the next start may download them again";
+  const KEPT = `${CATALOG_NAME}@1.3.0`;
+  const UNPROVEN =
+    "The kept provider catalog cannot be used, so an older one is, and a withdrawal in between is not known";
+  const NO_CATALOG =
+    "No provider catalog is kept with the provider packages, so a withdrawal since this Studio was built may not be known";
 
   const desired = () =>
     row(
@@ -833,22 +848,21 @@ describe("the packages the store keeps", () => {
     ]);
   });
 
-  /**
-   * A runner that writes `out` without the packages `left` names, each by its rule, as the installer with --each, judged
-   * by the catalog at `judge`.
-   */
-  function leavingOut(
-    left: Readonly<Record<string, string>>,
-    more: (request: InstallerChildRequest) => void = () => {},
-    judge = "1.1.0",
-  ) {
+  /** The day the installer writes of the catalog that does not have a package. */
+  const CATALOG_DAY = "2026-11-30T00:00:00.000Z";
+
+  /** A runner that writes `out` without the packages `left` names, each by its rule, as the installer with --each. */
+  function leavingOut(left: Readonly<Record<string, string>>) {
     const names = Object.keys(left).sort();
     const missing = names.map((name) => ({
       name,
       version: "1.0.0",
       rule: left[name] as string,
       sentence: "why",
-      about: { registry: "registry.npmjs.org" },
+      about: {
+        registry: "registry.npmjs.org",
+        ...(left[name] === "install-not-in-catalog" ? { date: CATALOG_DAY } : {}),
+      },
       engines: [{ id: engineOf(name), name: "Named", products: ["Like"] }],
     }));
     const runner = installingRunner();
@@ -874,16 +888,14 @@ describe("the packages the store keeps", () => {
         manifest: null,
       }));
       const written = JSON.parse(fs.readFileSync(request.report, "utf8"));
-      const catalog = { ...written.catalog, newest: { version: judge, sequence: 1 } };
-      fs.writeFileSync(request.report, JSON.stringify({ ...written, each: true, catalog, packages, refusals }));
+      fs.writeFileSync(request.report, JSON.stringify({ ...written, each: true, packages, refusals }));
       fs.writeFileSync(path.join(flag(request, "--out") as string, MISSING_FILE_NAME), missingText(missing));
-      more(request);
       return run;
     };
     return runner;
   }
 
-  test("a package the installer left out is missing and the set is served, a changed row named damaged and a catalog's day told", async () => {
+  test("a package the installer left out is missing and the set is served, a changed row named damaged and the rest as the installer wrote it", async () => {
     const names = ["@libredb/provider-a", "@libredb/provider-b", "@libredb/provider-c", "@libredb/provider-d"];
     const damaged = { archive: Buffer.from("changed").toString("base64") };
     const [a, b, c] = names as [string, string, string];
@@ -909,7 +921,7 @@ describe("the packages the store keeps", () => {
     expect(outcome?.served?.missing.packages.map(({ name, rule, about }) => [name, rule, about.date])).toEqual([
       [a, "install-kept-damaged", undefined],
       [b, gone, undefined],
-      [c, "install-not-in-catalog", "2026-12-01T00:00:00.000Z"],
+      [c, "install-not-in-catalog", CATALOG_DAY],
     ]);
     // Every package of the set by its kept row's engines, since a lock refused later leaves without all of them.
     expect(outcome?.served?.packages.map(({ engines }) => engines.map(({ name }) => name))).toEqual([
@@ -921,26 +933,6 @@ describe("the packages the store keeps", () => {
     expect(ofRoute(logs.info)).toEqual([
       [expect.stringContaining("installed"), expect.objectContaining({ packages: ["@libredb/provider-d@1.0.0"] })],
     ]);
-  });
-
-  test("the kept catalog keeps its day while another package is downloaded, and a day that is no date is left out", async () => {
-    const [a, b] = ["@libredb/provider-a", "@libredb/provider-b"] as const;
-    const desired = row(1, JSON.stringify({ ...JSON.parse(setDocument([])), packages: [pinText(a), pinText(b)] }));
-    const keeps = (request: InstallerChildRequest) => writeKept(request, packOf("1.1.0", [packed(b, "1.0.0")]));
-    for (const [keptAt, date] of [
-      ["2026-12-01T00:00:00.000Z", "2026-12-01T00:00:00.000Z"],
-      ["soon", undefined],
-    ] as const) {
-      // oxlint-disable-next-line no-await-in-loop -- one start after the other.
-      await store.keepPackages([keptCatalogRow("1.1.0", { keptAt }), keptRow(a, "1.0.0")], undefined);
-      // oxlint-disable-next-line no-await-in-loop -- one start after the other.
-      await bootOver([desired], leavingOut({ [a]: "install-not-in-catalog" }, keeps));
-      expect(providerInstallOutcome()?.served?.missing.packages.map(({ name, about }) => [name, about.date])).toEqual([
-        [a, date],
-      ]);
-      forgetProvidersDirectory();
-      forgetProviderInstallOutcome();
-    }
   });
 
   test("a start that may not know the newest withdrawal says so once at warn, with the installer's reasons", async () => {
@@ -964,18 +956,27 @@ describe("the packages the store keeps", () => {
     ]);
   });
 
-  test("with nothing left the set is served empty and no line says that it was installed, and a newer catalog's day is today's", async () => {
+  test("with nothing left the set is served empty and no line says that it was installed", async () => {
     const [a] = ["@libredb/provider-a"] as const;
     await store.keepPackages([keptCatalogRow("1.1.0"), keptRow(a, "1.0.0")], undefined);
     const desired = row(1, JSON.stringify({ ...JSON.parse(setDocument([])), packages: [pinText(a)] }));
-    const keeps = (request: InstallerChildRequest) => writeKept(request, packOf("1.2.0", []));
-    const runner = leavingOut({ [a]: "install-not-in-catalog" }, keeps, "1.2.0");
+    const runner = leavingOut({ [a]: "install-not-in-catalog" });
     await bootOver([desired], runner);
-    expect(providerInstallOutcome()?.served?.missing.packages[0]?.about.date).toBe(NOW.toISOString());
+    expect(providerInstallOutcome()?.served?.missing.packages).toHaveLength(1);
     expect(providersDirectory()).toBe(providerInstallOutcome()?.served?.directory as string);
-    expect(ofRoute(logs.info).map(([line]: unknown[]) => line)).toEqual([
-      "A newer provider catalog than the kept one was downloaded",
-    ]);
+    expect(ofRoute(logs.info)).toEqual([]);
+  });
+
+  test("a kept package that needs a newer Studio is left out as the installer wrote it, and its row stays", async () => {
+    const [a] = ["@libredb/provider-a"] as const;
+    await store.keepPackages([keptCatalogRow("1.1.0"), keptRow(a, "1.0.0")], undefined);
+    const before = [...store.kept.values()];
+    const desired = row(1, JSON.stringify({ ...JSON.parse(setDocument([])), packages: [pinText(a)] }));
+    const runner = leavingOut({ [a]: "install-needs-newer-studio" });
+    await bootOver([desired], runner);
+    const [missing] = providerInstallOutcome()?.served?.missing.packages ?? [];
+    expect([missing?.name, kindOf(missing?.rule as string), missing?.sentence]).toEqual([a, "newer-studio", "why"]);
+    expect([...store.kept.values()]).toEqual(before);
   });
 
   test("with nothing kept the packages come from the registry and are kept with their engines, and no row is called changed", async () => {
@@ -1036,41 +1037,69 @@ describe("the packages the store keeps", () => {
     expect(lines(logs.warn)).toEqual([]);
   });
 
-  test("a catalog row that is gone, or that no pack can have, leaves the run without a pack, and the catalog is named", async () => {
-    const cases: [() => void, string][] = [
-      [() => store.kept.delete(`${CATALOG_NAME}@1.3.0`), CATALOG_NAME],
-      [() => store.kept.set(`${CATALOG_NAME}@1.3.0`, keptCatalogRow("1.3.0", { proof: "{" })), `${CATALOG_NAME}@1.3.0`],
-      [
-        () => store.kept.set(`${CATALOG_NAME}@1.3.0`, keptCatalogRow("1.3.0", { proof: null })),
-        `${CATALOG_NAME}@1.3.0`,
-      ],
-      [
-        () => store.kept.set(`${CATALOG_NAME}@1.3.0`, keptCatalogRow("1.3.0", { archive: "?" })),
-        `${CATALOG_NAME}@1.3.0`,
-      ],
-      // A pack of this one is over the size the installer reads, which would refuse the whole run.
-      [
-        () =>
-          store.kept.set(`${CATALOG_NAME}@1.3.0`, keptCatalogRow("1.3.0", { proof: `"${"x".repeat(PACK_FILE_CAP)}"` })),
-        `${CATALOG_NAME}@1.3.0`,
-      ],
+  test("a catalog row that is gone, or that no pack can have, leaves the pack without a catalog, and a changed one is named", async () => {
+    const id = `${CATALOG_NAME}@1.3.0`;
+    const notUsed = [
+      "The kept provider catalog is changed, so it is not used",
+      { route: "provider-install", catalog: id },
     ];
-    for (const [damage, named] of cases) {
+    const cases: [() => void, unknown[]][] = [
+      [() => store.kept.delete(id), [[NO_CATALOG, { route: "provider-install" }]]],
+      [() => store.kept.set(id, keptCatalogRow("1.3.0", { proof: "{" })), [notUsed]],
+      [() => store.kept.set(id, keptCatalogRow("1.3.0", { archive: "?" })), [notUsed]],
+      [() => store.kept.set(id, keptCatalogRow("1.3.0", { archive: packed(ACME, "1.0.0").archive })), [notUsed]],
+      // A pack of this one is over the size the installer reads, which would refuse the whole run.
+      [() => store.kept.set(id, keptCatalogRow("1.3.0", { proof: `"${"x".repeat(PACK_FILE_CAP)}"` })), [notUsed]],
+    ];
+    for (const [damage, warned] of cases) {
       logs.warn.mockClear();
       forgetProvidersDirectory();
       store.kept.clear();
       // oxlint-disable-next-line no-await-in-loop -- each boot records its outcome in this process.
       await keepAll();
       damage();
-      // The registry's newest is the version the row states: the row that was not usable gives way.
-      const { runner, packs } = keepingRunner("1.3.0");
+      const { runner, packs } = keepingRunner();
       // oxlint-disable-next-line no-await-in-loop -- as above.
       await bootOver([desired()], runner);
-      expect(packs).toEqual([null]);
-      expect(lines(logs.warn)).toEqual([[CHANGED, { route: "provider-install", packages: [named] }]]);
+      expect(packs).toEqual([{ catalog: null, packages: [packed(ACME, "1.0.0"), packed(REDIS, "0.1.3")] }]);
+      expect(flag(runner.requests[0] as InstallerChildRequest, "--registry-seconds")).toBe("10");
+      expect(lines(logs.warn)).toEqual(warned);
       expect(providerInstallOutcome()?.failure).toBeNull();
-      expect(store.kept.get(`${CATALOG_NAME}@1.3.0`)).toEqual(keptCatalogRow("1.3.0", { keptAt: NOW.toISOString() }));
     }
+  });
+
+  test("a catalog that proves itself is kept and handed over with no proof beside it", async () => {
+    const signed = (version: string) => {
+      const { catalog, packages } = packOf(version, [packed(ACME, "1.0.0"), packed(REDIS, "0.1.3")]);
+      return { catalog: { ...(catalog as PackCatalog), proof: null }, packages };
+    };
+    const { runner, packs } = keepingRunner();
+    const { runInstaller } = runner;
+    runner.runInstaller = async (request) => {
+      const run = await runInstaller(request);
+      if (packs.length === 1) writeKept(request, signed("1.4.0"));
+      return run;
+    };
+    await bootOver([desired()], runner);
+    expect(store.kept.get(`${CATALOG_NAME}@1.4.0`)?.proof).toBeNull();
+    forgetProvidersDirectory();
+    await bootOver([desired()], runner);
+    expect(packs).toEqual([null, signed("1.4.0")]);
+    expect(lines(logs.warn)).toEqual([]);
+  });
+
+  test("a pack without a catalog, as a run writes it that Studio's own catalog judged, leaves the kept one as it is", async () => {
+    await store.keepPackages([keptCatalogRow("1.3.0"), keptRow(ACME, "1.0.0")]);
+    const { runner } = keepingRunner();
+    const { runInstaller } = runner;
+    runner.runInstaller = async (request) => {
+      const run = await runInstaller(request);
+      writeKept(request, { catalog: null, packages: [packed(ACME, "1.0.0"), packed(REDIS, "0.1.3")] });
+      return run;
+    };
+    await bootOver([desired()], runner);
+    expect([...store.kept.keys()].sort()).toEqual([ACME_ID, `${CATALOG_NAME}@1.3.0`, REDIS_ID].sort());
+    expect(lines(logs.warn)).toEqual([[CHANGED, { route: "provider-install", packages: [REDIS_ID] }]]);
   });
 
   test("a kept catalog the installer did not prove gives way to an older one it read, and is named once", async () => {
@@ -1083,26 +1112,47 @@ describe("the packages the store keeps", () => {
     };
     await bootOver([desired()], runner);
     expect([...store.kept.keys()].filter((id) => id.startsWith(CATALOG_NAME))).toEqual([`${CATALOG_NAME}@1.4.0`]);
-    expect(lines(logs.warn)).toEqual([[CHANGED, { route: "provider-install", packages: [`${CATALOG_NAME}@9.9.0`] }]]);
+    expect(lines(logs.warn)).toEqual([
+      [UNPROVEN, { route: "provider-install", catalog: `${CATALOG_NAME}@9.9.0`, used: `${CATALOG_NAME}@1.4.0` }],
+    ]);
     expect(lines(logs.info).map(([line]: unknown[]) => line)).toEqual([
       "The desired provider set was installed from the store",
     ]);
   });
 
+  test("a kept catalog that is newer than the one that judged a whole set did not prove, and one line names both", async () => {
+    for (const [judged, warned] of [
+      ["1.2.0", [[UNPROVEN, { route: "provider-install", catalog: KEPT, used: `${CATALOG_NAME}@1.2.0` }]]],
+      ["1.3.0", []],
+      ["1.4.0", []],
+    ] as const) {
+      logs.warn.mockClear();
+      forgetProvidersDirectory();
+      // oxlint-disable-next-line no-await-in-loop -- each boot records its outcome in this process.
+      await keepAll();
+      // oxlint-disable-next-line no-await-in-loop -- as above.
+      await bootOver(
+        [desired()],
+        installingRunner(PASSED, () => judged),
+      );
+      expect(lines(logs.warn)).toEqual([...warned]);
+      expect(store.kept.has(KEPT)).toBe(true);
+    }
+  });
+
   test("a catalog alone that came from the registry is named, a newer one at info and the changed kept one at warn", async () => {
     const newer = ["A newer provider catalog than the kept one was downloaded", `${CATALOG_NAME}@1.4.0`];
     const installed = ["The desired provider set was installed from the store", ACME_ID];
-    const other = Buffer.from("another archive").toString("base64");
+    // The archive of another version, with its own sha512: only the installer sees that it is not the row's.
+    const holding = (version: string) => {
+      const { integrity, archive } = packed(CATALOG_NAME, version);
+      return { integrity, archive };
+    };
     // The kept row, the catalog the run read of the registry, and the lines at info and at warn.
     const cases: [ReturnType<typeof keptCatalogRow>, string, unknown[][], unknown[][]][] = [
       [keptCatalogRow("1.3.0"), "1.4.0", [newer, installed], []],
-      [
-        keptCatalogRow("9.9.9", { archive: packed(CATALOG_NAME, "1.3.0").archive }),
-        "1.3.0",
-        [installed],
-        [[CHANGED, `${CATALOG_NAME}@9.9.9`]],
-      ],
-      [keptCatalogRow("1.3.0", { archive: other }), "1.3.0", [installed], [[CHANGED, `${CATALOG_NAME}@1.3.0`]]],
+      [keptCatalogRow("9.9.9", holding("1.3.0")), "1.3.0", [installed], [[UNPROVEN, `${CATALOG_NAME}@9.9.9`]]],
+      [keptCatalogRow("1.3.0", holding("1.2.0")), "1.3.0", [installed], [[CHANGED, `${CATALOG_NAME}@1.3.0`]]],
       [keptCatalogRow("1.3.0", { proof: "[]" }), "1.3.0", [installed], [[CHANGED, `${CATALOG_NAME}@1.3.0`]]],
     ];
     for (const [held, read, info, warn] of cases) {
@@ -1123,8 +1173,8 @@ describe("the packages the store keeps", () => {
       // Without the lines on what the boot before this one left in the directory.
       const named = (spy: ReturnType<typeof spyOn>) =>
         lines(spy).flatMap(([line, fields]: unknown[]) => {
-          const { packages } = fields as { packages?: string[] };
-          return packages === undefined ? [] : [[line, packages[0]]];
+          const { packages, catalog } = fields as { packages?: string[]; catalog?: string };
+          return packages === undefined && catalog === undefined ? [] : [[line, catalog ?? packages?.[0]]];
         });
       expect(named(logs.info)).toEqual(info);
       expect(named(logs.warn)).toEqual(warn);
@@ -1190,7 +1240,7 @@ describe("the packages the store keeps", () => {
     for (const write of writings) {
       logs.warn.mockClear();
       forgetProvidersDirectory();
-      const runner = installingRunner(PASSED);
+      const runner = installingRunner(PASSED, () => "1.4.0");
       const { runInstaller } = runner;
       runner.runInstaller = async (request) => {
         write(request);

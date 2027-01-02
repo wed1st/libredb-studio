@@ -39,6 +39,24 @@ test("a package without a row, with other bytes, another integrity or engines no
   expect(notKept([], [])).toEqual([]);
 });
 
+test("packages that are kept without a catalog are named at a start, and by no plan after it", async () => {
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "kept-set-"));
+  const warn = spyOn(logger, "warn").mockImplementation(() => {});
+  try {
+    const rows = [keptRow(ACME, "1.0.0"), keptRow(REDIS, "0.1.3")];
+    const store = async () => ({ readKeptPackages: async () => rows, keepPackages: async () => {} });
+    await handKept(store, PINS, scratch, false);
+    expect(warn.mock.calls).toEqual([]);
+    await handKept(store, PINS, path.join(scratch), true);
+    expect(warn.mock.calls.map(([line]) => line)).toEqual([
+      "No provider catalog is kept with the provider packages, so a withdrawal since this Studio was built may not be known",
+    ]);
+  } finally {
+    warn.mockRestore();
+    fs.rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
 describe("a run over a store that stops answering", () => {
   // docs/HELM_CHART.md and docs/PROVIDER_HOST.md add it up twice beside the other waits of a start.
   test("waits for ten seconds", () => {
@@ -48,7 +66,7 @@ describe("a run over a store that stops answering", () => {
   const UNREAD = "The kept provider packages could not be read, so they are downloaded";
   const NOT_KEPT = "The downloaded provider packages may not have been kept, so the next start may download them again";
   const LATE = { route: "provider-install", error: `No answer within ${KEPT_STORE_MS} ms` };
-  const NOTHING: HandedPack = { pack: null, heldCatalog: undefined, catalogKeptAt: undefined, rows: new Map() };
+  const NOTHING: HandedPack = { pack: null, heldCatalog: undefined, rows: new Map() };
   let scratch: string;
   let warn: ReturnType<typeof spyOn<typeof logger, "warn">>;
 

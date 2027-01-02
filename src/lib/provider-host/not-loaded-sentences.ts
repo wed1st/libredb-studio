@@ -1,7 +1,10 @@
 /**
- * What an administrator reads of a provider package that is not loaded: why, and what helps. Everybody else reads
- * `notLoadedTypeSentence` (src/lib/db/type-id-sentences.ts), which names neither a rule nor a package.
+ * What an administrator reads of a provider package that is not loaded: why, and what helps; and of a registry that did
+ * not give its provider catalog. Everybody else reads `notLoadedTypeSentence` (src/lib/db/type-id-sentences.ts), which
+ * names neither a rule nor a package.
  */
+import type { RegistryProblem } from "@/lib/provider-install/report";
+import { UNKNOWN_FORM, UNKNOWN_FORM_SENTENCE } from "@/lib/provider-install/screen-sentences";
 import type { NotLoaded } from "./not-loaded";
 
 /** What a check of this Studio found, as the end of "This Studio does not accept it: ". */
@@ -38,7 +41,15 @@ const ANY_CLAUSE = "it did not pass one of its checks";
 
 const ended = (text: string) => (/[.!?]$/.test(text) ? text : `${text}.`);
 
-const DAY = new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "long", year: "numeric", timeZone: "UTC" });
+const DAY_FORMAT = new Intl.DateTimeFormat("en-GB", {
+  day: "numeric",
+  month: "long",
+  year: "numeric",
+  timeZone: "UTC",
+});
+
+/** The day of the ISO-8601 time `iso` in words, "10 December 2026", the same one everywhere. */
+export const dayInWords = (iso: string): string => DAY_FORMAT.format(new Date(iso));
 
 /** What a registry that did not give a package did, and what helps: `reason` is what it answered, where it did. */
 function registrySentences({ registry = "the registry", reason }: NotLoaded["about"], when: string) {
@@ -48,6 +59,18 @@ function registrySentences({ registry = "the registry", reason }: NotLoaded["abo
         did: `${registry} did not give it ${when} (${reason})`,
         helps: `Restart Studio when ${registry} has it again, or remove it.`,
       };
+}
+
+/** What a registry did in place of giving a provider catalog this Studio can use. */
+export function catalogProblemSentence({ registry, kind, answer }: RegistryProblem): string {
+  switch (kind) {
+    case "no-answer":
+      return `${registry} did not answer.`;
+    case "answered":
+      return `${registry} did not give its catalog (${answer}).`;
+    case "refused":
+      return `This Studio does not accept the provider catalog of ${registry}.`;
+  }
 }
 
 /** Why `pkg` is not loaded and what helps, a sentence each. */
@@ -74,15 +97,17 @@ export function whyAndHelp(pkg: NotLoaded): { readonly why: string; readonly hel
             : `Version ${about.replacement} can be installed in its place.`,
       };
     case "not-in-catalog": {
-      const of = about.date === undefined ? "" : `, of ${DAY.format(new Date(about.date))},`;
+      const of = about.date === undefined ? "" : `, of ${dayInWords(about.date)},`;
       return {
         why: `The provider catalog this server knows${of} does not have version ${version}.`,
         helps: "Look for a newer catalog below, then restart Studio.",
       };
     }
     case "newer-studio":
+      // Every version is refused alike then, an older one too.
+      if (sentence === UNKNOWN_FORM_SENTENCE) return { why: UNKNOWN_FORM, helps: "Update Studio." };
       return {
-        why: "It needs a newer Studio than this one.",
+        why: rule === "install-needs-newer-studio" ? sentence : "It needs a newer Studio than this one.",
         helps: "Update Studio, or install an older version.",
       };
     case "permissions-row":

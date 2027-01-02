@@ -306,7 +306,7 @@ A derived image or a volume installed once needs no registry at start ([PROVIDER
 
 `providers.screen` lets a Studio admin install provider packages from the admin screen ([PROVIDER_HOST.md](PROVIDER_HOST.md#installing-from-the-admin-screen)).
 The server keeps the provider set in its store, and every pod start installs the desired set from the packages kept there, running the installer as a child inside Studio's own container.
-The npm registry is asked only for a package the store does not keep whole, and for each of them where it keeps no catalog the installer can be handed, as at the first start after an upgrade from a release that kept none.
+The npm registry is asked only for a package the store does not keep whole, as at the first start after an upgrade from a release that kept none, and for one that no catalog the start knows lists.
 It is off by default, and a default render has no variable, volume, ConfigMap or annotation of it.
 
 **Objects.** Enabled, the chart renders in Studio's container:

@@ -606,6 +606,9 @@ describe("no path reaches a body", () => {
         ...catalogReport(),
         outcome: "registry-failed",
         catalog: null,
+        date: null,
+        from: null,
+        problem: { registry: "registry.npmjs.org", kind: "no-answer", answer: null },
         rows: [],
         refusals: [{ rule: "install-registry", subject: `${directory}/x`, sentence: `cannot write ${directory}/x` }],
       },
@@ -706,15 +709,27 @@ describe("the packages the store keeps", () => {
     };
   });
 
-  /** The registry does not answer: a catalog read fails, and one that asks it nothing answers. */
-  function closeRegistry(reason: "registry-failed" | "timeout" = "registry-failed") {
+  /** The registry does not answer: the one catalog run reports so, beside the catalog of `from`. */
+  function closeRegistry(from: "kept" | "studio", date: string | null = "2026-12-10T08:30:00.000Z") {
     const answers = fake.script.catalog;
-    fake.script.catalog = () => {
-      if (fake.requests.at(-1)?.args.includes("--offline")) return answers();
-      if (reason === "timeout") return { run: { code: null, signal: "SIGKILL", timedOut: true } };
-      const refusals = [{ rule: "registry", subject: "https://registry.npmjs.org/x", sentence: "it did not answer" }];
-      return { report: { ...catalogReport(), outcome: reason, catalog: null, rows: [], refusals }, run: { code: 3 } };
-    };
+    const subject = "https://registry.npmjs.org/@libredb%2Fprovider-catalog";
+    const refusals = [{ rule: "install-registry", subject, sentence: "the connection was reset" }];
+    const problem = { registry: "registry.npmjs.org", kind: "no-answer", answer: null };
+    fake.script.catalog = () => ({
+      report: { ...(answers().report as object), outcome: "registry-failed", from, date, problem, refusals },
+      run: { code: 3 },
+    });
+  }
+
+  /** From here on the registry's newest catalog is refused. */
+  function refuseCatalog(from: "kept" | "studio", date: string | null = "2026-12-10T08:30:00.000Z") {
+    const answers = fake.script.catalog;
+    const refusals = [{ rule: "install-provenance", subject: "the catalog", sentence: "it is not proven" }];
+    const problem = { registry: "registry.npmjs.org", kind: "refused", answer: null };
+    fake.script.catalog = () => ({
+      report: { ...(answers().report as object), outcome: "refused", from, date, problem, refusals },
+      run: { code: 1 },
+    });
   }
 
   const keptIds = () => [...store.kept.keys()].sort();
@@ -722,7 +737,7 @@ describe("the packages the store keeps", () => {
   test("go in with the plan that used them, and a refused trial keeps none", async () => {
     written = packOf("1.3.1", [packed(ACME, "2.0.0")]);
     const res = await POST(post({ action: "install", name: ACME, version: "2.0.0" }));
-    expect([res.status, (await res.json()).catalogKept]).toEqual([201, false]);
+    expect([res.status, (await res.json()).catalogKept]).toEqual([201, null]);
     expect([...store.kept.values()]).toEqual([
       keptCatalogRow("1.3.1", { keptAt: AT }),
       keptRow(ACME, "2.0.0", { keptAt: AT, engines: expect.any(String) }),
@@ -805,47 +820,52 @@ describe("the packages the store keeps", () => {
     ]);
   });
 
-  test("a revert and a removal go on with the kept catalog while the registry does not answer, and say so", async () => {
+  test("a revert and a removal go on with the catalog there is while the registry does not answer or its catalog is refused, by one catalog run, and say of which day", async () => {
     store.versions.push(setVersion(1, [plain(PINNED_REDIS)]));
     store.versions.push(setVersion(2, [plain(PINNED_ACME), plain(PINNED_REDIS)]));
     await store.keepPackages([keptCatalogRow("1.3.1"), keptRow(ACME, "2.0.0"), keptRow(REDIS, "0.1.1")]);
-    for (const reason of ["registry-failed", "timeout"] as const) {
-      closeRegistry(reason);
+    const answers = fake.script.catalog;
+    for (const [from, date, without, kind] of [
+      ["kept", "2026-12-10T08:30:00.000Z", closeRegistry, "no-answer"],
+      ["studio", null, closeRegistry, "no-answer"],
+      ["kept", "2026-12-10T08:30:00.000Z", refuseCatalog, "refused"],
+    ] as const) {
+      fake.script.catalog = answers;
+      without(from, date);
       for (const body of [
         { action: "revert", toVersion: 1 },
         { action: "remove", name: ACME },
       ]) {
+        fake.requests.length = 0;
         // oxlint-disable-next-line no-await-in-loop -- one trial runs at a time.
         const res = await POST(post(body));
         // oxlint-disable-next-line no-await-in-loop -- as above.
-        expect([res.status, (await res.json()).catalogKept]).toEqual([201, true]);
+        const { catalogKept } = await res.json();
+        expect([res.status, catalogKept]).toEqual([
+          201,
+          { registry: "registry.npmjs.org", kind, answer: null, version: "1.3.1", date },
+        ]);
         expect(packs.at(-1)).toEqual(packOf("1.3.1", [packed(REDIS, "0.1.1")]));
+        expect(fake.requests.map(({ command }) => command)).toEqual(["catalog", "install"]);
       }
     }
   });
 
-  test("an install needs the registry, and so does a revert where no catalog is kept or the registry's is refused", async () => {
+  test("an install needs the registry's own catalog, whether it did not answer or its catalog is refused", async () => {
     store.versions.push(setVersion(1, [plain(PINNED_REDIS)]));
     store.versions.push(setVersion(2, [plain(PINNED_ACME), plain(PINNED_REDIS)]));
     const answers = fake.script.catalog;
-    closeRegistry();
-    const reasonOf = async (body: unknown) => (await (await POST(post(body))).json()).reason;
-    expect(await reasonOf({ action: "revert", toVersion: 1 })).toBe("catalog-registry-failed");
-    await store.keepPackages([keptCatalogRow("1.3.1")]);
-    expect(await reasonOf({ action: "install", name: REDIS, version: "0.1.4" })).toBe("catalog-registry-failed");
-    fake.script.catalog = () => {
-      const refused = { rule: "provenance", subject: "the catalog", sentence: "it is not proven" };
-      const report = {
-        ...(answers().report as object),
-        outcome: "refused",
-        catalog: null,
-        rows: [],
-        refusals: [refused],
-      };
-      return { report, run: { code: 1 } };
-    };
-    expect(await reasonOf({ action: "revert", toVersion: 1 })).toBe("catalog-refused");
-    expect(fake.requests.every(({ args }) => !args.includes("--offline"))).toBe(true);
+    closeRegistry("kept");
+    const answerOf = async (body: unknown) => (await POST(post(body))).json();
+    expect(await answerOf({ action: "install", name: REDIS, version: "0.1.4" })).toEqual({
+      error: "The installer could not read the provider catalog.",
+      reason: "catalog-registry-failed",
+      refusals: [expect.objectContaining({ rule: "install-registry", sentence: "the connection was reset" })],
+    });
+    fake.script.catalog = answers;
+    refuseCatalog("kept");
+    expect((await answerOf({ action: "install", name: REDIS, version: "0.1.4" })).reason).toBe("catalog-refused");
+    expect(fake.requests.every(({ command }) => command === "catalog")).toBe(true);
   });
 });
 
