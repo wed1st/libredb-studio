@@ -116,7 +116,7 @@ export function validateThresholdConfig(raw: unknown): ValidateThresholdConfigRe
 }
 
 /** Parse a legacy per-user `threshold_config` JSON row; returns null if malformed. */
-export function parseThresholdConfigJson(raw: string): ThresholdConfig[] | null {
+function parseThresholdConfigJson(raw: string): ThresholdConfig[] | null {
   try {
     const parsed: unknown = JSON.parse(raw);
     const result = validateThresholdConfig(parsed);
