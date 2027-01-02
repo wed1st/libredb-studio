@@ -104,7 +104,9 @@ describe("threshold-config-client and useThresholdConfig", () => {
     expect(calls).toBeGreaterThanOrEqual(3);
   });
 
-  test("useThresholdConfig reports failed=true on failed first read and clears it after the next good read", async () => {
+  test("useThresholdConfig reports failed=true with defaults on failed first read and clears it after the next good read", async () => {
+    // Even if an earlier in-memory cache held custom values, a failed first read falls back to DEFAULT_THRESHOLDS
+    setCachedThresholdConfig(CUSTOM_THRESHOLDS);
     let fail = true;
     mockGlobalFetch({
       "/api/threshold-config": () =>
@@ -116,6 +118,7 @@ describe("threshold-config-client and useThresholdConfig", () => {
     const { result } = renderHook(() => useThresholdConfig());
     await waitFor(() => expect(result.current.failed).toBe(true));
     expect(result.current.ready).toBe(false);
+    expect(result.current.thresholds).toEqual(DEFAULT_THRESHOLDS);
 
     // Another failed refresh keeps failed=true
     await act(async () => {

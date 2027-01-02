@@ -437,6 +437,12 @@ describe("SecurityTab", () => {
       expect(getByTestId("threshold-load-error").textContent).toContain("Thresholds unavailable");
     });
 
+    // Controls stay disabled while the initial load failed so defaults cannot overwrite stored thresholds
+    expect((getByText("Reset Defaults").closest("button") as HTMLButtonElement).disabled).toBe(true);
+    expect((getByText("Save Config").closest("button") as HTMLButtonElement).disabled).toBe(true);
+    const disabledSlider = renderResult!.container.querySelector('[role="slider"]');
+    expect(disabledSlider?.getAttribute("data-disabled")).not.toBeNull();
+
     // Retry while still failing keeps the error banner visible
     await act(async () => {
       fireEvent.click(getByText("Retry"));

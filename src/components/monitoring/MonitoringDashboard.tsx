@@ -85,7 +85,7 @@ export function MonitoringDashboard({ isEmbedded = false }: MonitoringDashboardP
 
   // Load connections (user + managed seed connections)
   const { connections: allConns } = useAllConnections();
-  const { thresholds, failed: thresholdsFailed } = useThresholdConfig();
+  const { thresholds, failed: thresholdsFailed, refresh: refreshThresholds } = useThresholdConfig();
   const engineCatalog = useEngineCatalog();
 
   // The id of the connection the page opened on without a pick. It is held while that connection is listed, whatever
@@ -290,7 +290,10 @@ export function MonitoringDashboard({ isEmbedded = false }: MonitoringDashboardP
               variant="ghost"
               size="icon"
               className="h-8 w-8"
-              onClick={refresh}
+              onClick={() => {
+                void refresh();
+                void refreshThresholds();
+              }}
               disabled={loading}
               title="Refresh now"
             >

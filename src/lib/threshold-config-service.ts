@@ -85,10 +85,11 @@ export function validateThresholdConfig(raw: unknown): ValidateThresholdConfigRe
     if (typeof metric !== "string" || metric.trim().length === 0) {
       return { ok: false, error: `thresholds[${i}].metric must be a non-empty string` };
     }
-    if (seenMetrics.has(metric)) {
-      return { ok: false, error: `Duplicate threshold metric: ${metric}` };
+    const normalizedMetric = metric.trim();
+    if (seenMetrics.has(normalizedMetric)) {
+      return { ok: false, error: `Duplicate threshold metric: ${normalizedMetric}` };
     }
-    seenMetrics.add(metric);
+    seenMetrics.add(normalizedMetric);
 
     if (typeof label !== "string" || label.trim().length === 0) {
       return { ok: false, error: `thresholds[${i}].label must be a non-empty string` };
@@ -104,7 +105,7 @@ export function validateThresholdConfig(raw: unknown): ValidateThresholdConfigRe
     }
 
     normalized.push({
-      metric: metric.trim(),
+      metric: normalizedMetric,
       warning,
       critical,
       direction,

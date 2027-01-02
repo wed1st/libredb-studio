@@ -48,6 +48,7 @@ const monitoringDataDefaults = (): MonitoringHookState => ({
 
 const mockUseMonitoringData = mock(monitoringDataDefaults);
 let thresholdConfigFailed = false;
+const mockRefreshThresholds = mock(async () => {});
 
 mock.module("@/hooks/use-monitoring-data", () => ({
   useMonitoringData: mockUseMonitoringData,
@@ -58,7 +59,7 @@ mock.module("@/hooks/use-threshold-config", () => ({
     thresholds: DEFAULT_THRESHOLDS,
     ready: !thresholdConfigFailed,
     failed: thresholdConfigFailed,
-    refresh: async () => {},
+    refresh: mockRefreshThresholds,
   }),
 }));
 
@@ -1167,5 +1168,13 @@ describe("MonitoringDashboard on a served provider package's engine", () => {
     } finally {
       thresholdConfigFailed = false;
     }
+  });
+
+  test("Refresh now reloads alert thresholds alongside monitoring data", async () => {
+    mockRefreshThresholds.mockClear();
+    const user = userEvent.setup();
+    const { view } = await openOn(PANELS_ID);
+    await user.click(view.getByTitle("Refresh now"));
+    expect(mockRefreshThresholds).toHaveBeenCalledTimes(1);
   });
 });

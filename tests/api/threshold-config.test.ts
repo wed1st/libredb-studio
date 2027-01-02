@@ -185,7 +185,7 @@ describe("/api/threshold-config", () => {
           makePutRequest({
             thresholds: [
               { metric: "dup", warning: 1, critical: 2, direction: "above", label: "A" },
-              { metric: "dup", warning: 3, critical: 4, direction: "above", label: "B" },
+              { metric: " dup ", warning: 3, critical: 4, direction: "above", label: "B" },
             ],
           }),
         )

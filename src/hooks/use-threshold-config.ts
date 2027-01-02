@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { ThresholdConfig } from "@/lib/monitoring-thresholds";
+import { DEFAULT_THRESHOLDS, type ThresholdConfig } from "@/lib/monitoring-thresholds";
 import { fetchThresholdConfig, getCachedThresholdConfig } from "@/lib/threshold-config-client";
 
 export interface UseThresholdConfigResult {
@@ -47,6 +47,7 @@ export function useThresholdConfig(): UseThresholdConfigResult {
       })
       .catch(() => {
         if (!mountedRef.current || controller.signal.aborted) return;
+        setThresholds(DEFAULT_THRESHOLDS);
         setFailed(true);
       });
 

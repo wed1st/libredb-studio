@@ -177,12 +177,12 @@ function ThresholdSettings() {
   }, []);
 
   const hasChanges = useMemo(
-    () => writable && serializeThresholds(thresholds) !== serializeThresholds(savedThresholds),
-    [writable, thresholds, savedThresholds],
+    () => writable && loadError === null && serializeThresholds(thresholds) !== serializeThresholds(savedThresholds),
+    [writable, loadError, thresholds, savedThresholds],
   );
 
   const updateThreshold = (index: number, field: "warning" | "critical", value: number) => {
-    if (!writable || saving) return;
+    if (!writable || loading || saving || loadError !== null) return;
     setThresholds((prev) => {
       const updated = [...prev];
       updated[index] = { ...updated[index], [field]: value };
@@ -191,7 +191,7 @@ function ThresholdSettings() {
   };
 
   const handleSave = async () => {
-    if (!writable || saving) return;
+    if (!writable || loading || saving || loadError !== null) return;
     setSaving(true);
     try {
       const response = await updateThresholdConfig(thresholds);
@@ -206,7 +206,7 @@ function ThresholdSettings() {
   };
 
   const handleReset = () => {
-    if (!writable || saving) return;
+    if (!writable || loading || saving || loadError !== null) return;
     setThresholds(DEFAULT_THRESHOLDS);
   };
 
@@ -217,7 +217,7 @@ function ThresholdSettings() {
     return { warn: "text-warning", crit: "text-danger" };
   };
 
-  const controlsDisabled = !writable || loading || saving;
+  const controlsDisabled = !writable || loading || saving || loadError !== null;
 
   return (
     <div className="space-y-6">
