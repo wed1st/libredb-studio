@@ -9,6 +9,8 @@ import path from "node:path";
 import { clearRateLimitState } from "@/lib/api/rate-limit";
 import { forgetProviderInstallConfig, recordProviderInstallConfig } from "@/lib/provider-install/install-outcome";
 import { forgetScreenRuns } from "@/lib/provider-install/screen-runs";
+import { forgetProviderPackageStates, recordProviderPackageStates } from "@/lib/provider-host/package-states";
+import { forgetWaitingEngines, waitingEngines } from "@/lib/provider-host/waiting-engines";
 import {
   ACME,
   auditLines,
@@ -38,6 +40,7 @@ beforeEach(() => {
   clearRateLimitState();
   forgetScreenRuns();
   harness.session = { role: "admin", username: "admin" };
+  recordProviderPackageStates([]);
   store = new FakeProviderSetStore();
   fake = screenDependencies(store);
   harness.deps = fake.deps;
@@ -47,6 +50,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  forgetProviderPackageStates();
+  forgetWaitingEngines();
   forgetProviderInstallConfig();
 });
 
@@ -116,6 +121,12 @@ describe("POST /api/admin/providers/plans/[id]/apply", () => {
         route: `${ACME}@2.0.0`,
       }),
     );
+  });
+
+  test("the engines it installs are told to open after the restart at once", async () => {
+    expect(waitingEngines()).toEqual([]);
+    await apply(...applyRequest(await planOf({ action: "install", name: REDIS, version: "0.1.4" })));
+    expect(waitingEngines().map(({ id }) => id)).toEqual(["redis"]);
   });
 
   test("an unknown id, or one not of the form, is 404 plan-missing, audited", async () => {

@@ -9,6 +9,13 @@
  * catalog's set rules. `newest` is the newest version of the provider set the start read from the server store
  * (src/lib/provider-install/newest-set.ts), null where it did not ask; nothing here asks the store.
  *
+ * Beside the locks it reads which installed packages are not there: what the boot install of this process left out or
+ * could not install (src/lib/provider-install/install-outcome.ts), else `providers.missing.json` of the operator's
+ * directory (./providers-missing.ts), whoever wrote it. The choice names the ones it wants, and the catalog answers
+ * their engines as not loaded, but for an engine another package serves. They and the refused packages of the
+ * operator's directory are this process's packages that are not loaded (`recordNotLoaded`, ./not-loaded). Each one left
+ * out is logged at error; a file that cannot be read is too, and stops nothing, since it only explains.
+ *
  * `admitProvidersAtBoot(moduleMcpTools, newest)`:
  * 1. reads nothing when a server catalog is installed already, from another `register()` call or another bundle of the
  *    process, and answers true; otherwise begins the catalog's boot (`beginServerCatalogBoot`), which the install of
@@ -150,17 +157,26 @@ import {
 import { STUDIO_HELD_NAMES } from "@/lib/db/studio-held-names";
 import { governanceEnabled } from "@/lib/governance/config";
 import { logger } from "@/lib/logger";
-import { refuseInstalledSet } from "@/lib/provider-install/install-outcome";
+import { type LostPackage, providerInstallOutcome, refuseInstalledSet } from "@/lib/provider-install/install-outcome";
 import type { NewestSet } from "@/lib/provider-install/stored-set";
 import { getStorageProviderType } from "@/lib/storage/provider-type";
 import * as admission from "./admission";
 import { PROVIDER_IMPORT_DEADLINE_MS } from "./admission-record";
 import { logAdmitted, logEngineChoice, logLateSettle, logRefusal } from "./admission-log";
-import { type DecideEngines, decideEngines, type EngineChoice, inUse, recordEngineChoice } from "./engine-choice";
+import {
+  type DecideEngines,
+  decideEngines,
+  type EngineChoice,
+  inUse,
+  type PackageOnServer,
+  recordEngineChoice,
+} from "./engine-choice";
 import { recordPackageDirectories } from "./package-directories";
 import { type LoosenedEngineClaims, type ProviderPackageState, recordProviderPackageStates } from "./package-states";
+import { kindOf, type NotLoaded, recordNotLoaded } from "./not-loaded";
 import { withEveryManifestGrant } from "./manifest-grants";
 import { catalogConflictRefusal, type LockRefusal, type PackageRefusal } from "./provider-refusals";
+import { type MissingFileRead, type MissingPackage, readMissingFile } from "./providers-missing";
 import { bundledProvidersDirectory, providersDirectory } from "./providers-dir";
 import * as providersLock from "./providers-lock";
 import { type ReservedEngine, reservedWithoutLine } from "./reserved-engines";
@@ -181,6 +197,16 @@ const MANIFEST_GRANTS_NOT_READ =
 /** The line each reserved engine id an operator package serves without its lock handing it over is named with. */
 const RESERVED_WITHOUT_LINE =
   "A package of the operator's providers directory serves an engine id reserved for another package, and its lock does not hand the id to it. It is served; the next providers lock refuses it until the row is in the file named with --reserved-engines";
+
+/** The line each installed package an install left out is named with. */
+const LEFT_OUT = "An installed provider package was not loaded";
+
+/** The line of a file of missing packages nobody can read: what it would explain is not known. */
+const MISSING_UNREADABLE =
+  "The file that names the installed provider packages left out of the providers directory cannot be read, so a missing package is not named";
+
+/** The line a package that file names is ignored with, since the lock holds it. */
+const MISSING_IN_LOCK = "A provider package is named as missing and its lock holds it, so the lock's entry is read";
 
 /** The grants of `pkg`'s lock entry, each as the grant register's package row of its name, version and digest. */
 function lockRows(pkg: providersLock.VerifiedPackage): RegisterPackageRow[] {
@@ -211,6 +237,8 @@ export type BootAdmission =
       readonly read: true;
       readonly admitted: readonly AdmittedForCatalog[];
       readonly refused: readonly RefusedForCatalog[];
+      /** The refusal of each package of the operator's directory among them, by name. */
+      readonly operatorRefusals: ReadonlyMap<string, PackageRefusal>;
       /**
        * The packages none of whose engines is in use, which were checked and not imported, and the refused packages
        * whose every file matched its lock entry and whose manifest was read: what the composer knows their engines by
@@ -276,6 +304,8 @@ export async function bootAdmission(
   register: GrantRegister,
   moduleMcpTools: readonly string[],
   decide: DecideEngines = () => ({ source: "none" }),
+  /** Told of each package right before its import: the installer's child passes it, so its parent knows which one broke it. */
+  at: (name: string, version: string) => void = () => {},
 ): Promise<BootAdmission> {
   const reads: {
     readonly directory: DirectoryKind;
@@ -301,6 +331,7 @@ export async function bootAdmission(
     reads.flatMap(({ directory, lock }) => lock.packages.map(({ name, engines }) => ({ directory, name, engines }))),
   );
   const refused: RefusedForCatalog[] = [];
+  const operatorRefusals = new Map<string, PackageRefusal>();
   const unloaded: GrantedPackage[] = [];
   // Each package's state, recorded where its outcome is decided (./package-states).
   const states: ProviderPackageState[] = [];
@@ -311,6 +342,7 @@ export async function bootAdmission(
   ) => {
     states.push(packageState(directory, pkg, "refused", { code: refusal.code, rule: refusal.rule }, [], []));
     refused.push(refusedOf(refusal, catalogEngines(directory, pkg.engines)));
+    if (directory === "operator") operatorRefusals.set(pkg.name, refusal);
   };
   const verified: { readonly directory: DirectoryKind; readonly pkg: providersLock.VerifiedPackage }[] = [];
   for (const { directory, lock } of reads) {
@@ -378,6 +410,7 @@ export async function bootAdmission(
       }
       // One at a time, the bundled directory's first, each directory's in package-name order, the order its lock's read
       // answers: each deadline is its own package's, and the log follows that order.
+      at(pkg.name, pkg.version);
       // oxlint-disable-next-line no-await-in-loop -- each import runs after the one before, on purpose.
       const answer = await admission.admitPackage(pkg, {
         ...checks,
@@ -468,6 +501,7 @@ export async function bootAdmission(
     read: true,
     admitted: Object.freeze(kept),
     refused: Object.freeze(refused),
+    operatorRefusals,
     unloaded: Object.freeze(unloaded),
     register: granted,
     // The bundled directory's packages first, each directory's in package-name order, the order its lock's read answers.
@@ -652,6 +686,74 @@ async function bootOnce(
   }
 }
 
+/** What is not there of the installed packages, and whether the install as a whole failed for it. */
+interface MissingAtBoot extends MissingFileRead {
+  readonly packages: readonly LostPackage[];
+  readonly isWhole: boolean;
+}
+
+/** The installed packages that are not there: this process's own install says, else the file beside `operator`'s lock. */
+function missingAtBoot(operator: string | null): MissingAtBoot {
+  const outcome = providerInstallOutcome();
+  if (outcome?.failure) return { packages: outcome.failure.missing, problem: null, isWhole: true };
+  if (outcome?.served) return { ...outcome.served.missing, isWhole: false };
+  return { ...(operator === null ? { packages: [], problem: null } : readMissingFile(operator)), isWhole: false };
+}
+
+/** `missing` less the packages a lock holds too. */
+function notThere(
+  missing: readonly LostPackage[],
+  packages: readonly { readonly name: string }[],
+): readonly LostPackage[] {
+  return missing.filter(({ name }) => !packages.some((pkg) => pkg.name === name));
+}
+
+/** `missing` as the choice of engines reads a package, less the ones `packages` hold. */
+function leftOut(missing: readonly MissingPackage[], packages: readonly PackageOnServer[]): readonly PackageOnServer[] {
+  return notThere(missing, packages).map(({ name, engines }) => ({
+    directory: "operator",
+    name,
+    engines: engines.map(({ id }) => id),
+    missing: true,
+  }));
+}
+
+/**
+ * The refused packages of the operator's directory, named as a missing one is: by its refusal's code and sentence, and
+ * with the names its manifest has for its engines, where it was read. An engine a bundled package names is left out.
+ */
+function refusedOfOperator(answer: Extract<BootAdmission, { read: true }>): readonly MissingPackage[] {
+  const bundled = new Set(answer.packages.flatMap((pkg) => (pkg.directory === "bundled" ? pkg.engines : [])));
+  return answer.packages.flatMap(({ directory, name, version, engines }) => {
+    const refusal = directory === "operator" ? answer.operatorRefusals.get(name) : undefined;
+    if (refusal === undefined) return [];
+    const read = answer.unloaded.find((pkg) => !pkg.bundled && pkg.name === name)?.manifest;
+    const named = engines
+      .filter((id) => !bundled.has(id))
+      .map((id) => ({
+        id,
+        name: read?.engines.find((engine) => engine.id === id)?.displayName ?? id,
+        products: [
+          ...new Set((read?.compatibility ?? []).flatMap(({ engine, product }) => (engine === id ? [product] : []))),
+        ],
+      }));
+    return [{ name, version, rule: refusal.code, sentence: refusal.sentence, about: {}, engines: named }];
+  });
+}
+
+/** Logs what `missing` says: a file that cannot be read, a package the lock holds too, and each one left out. */
+function logMissing({ packages, problem, isWhole }: MissingAtBoot, gone: readonly MissingPackage[]): void {
+  if (problem !== null) logger.error(MISSING_UNREADABLE, undefined, { route: ROUTE, problem });
+  // A failed install is logged as a whole when it fails (src/lib/provider-install/install-outcome.ts).
+  if (isWhole) return;
+  for (const { name, version } of packages.filter((pkg) => !gone.includes(pkg))) {
+    logger.warn(MISSING_IN_LOCK, { route: ROUTE, package: `${name} ${version}` });
+  }
+  for (const { name, version, rule, sentence } of gone) {
+    logger.error(LEFT_OUT, undefined, { route: ROUTE, package: `${name} ${version}`, rule, sentence });
+  }
+}
+
 /** Steps 2 to 4 of the module's docblock, run once the catalog's boot has begun. */
 async function admitAndInstall(
   moduleMcpTools: readonly string[],
@@ -659,12 +761,13 @@ async function admitAndInstall(
   directories: BootDirectories,
 ): Promise<boolean> {
   if (directories.bundled === null && directories.operator === null) return refuseBootWithoutDirectory();
+  const missing = missingAtBoot(directories.operator);
   const answer = await bootAdmission(
     directories,
     PROVIDER_IMPORT_DEADLINE_MS,
     STUDIO_GRANT_REGISTER,
     moduleMcpTools,
-    decide,
+    decide === undefined ? undefined : (packages) => decide([...packages, ...leftOut(missing.packages, packages)]),
   );
   if (!answer.read) {
     // An installed provider set's lock refused as a whole is that install's failure, not the boot's: the bundled
@@ -675,11 +778,22 @@ async function admitAndInstall(
     return refuseBoot(answer.refusal, answer.directory);
   }
   const { choice } = answer;
-  const catalog = composeServerCatalog(answer.admitted, answer.refused, answer.register, answer.unloaded, (engine) =>
-    inUse(choice, engine),
+  const gone = notThere(missing.packages, answer.packages);
+  const notLoaded = [...gone, ...refusedOfOperator(answer)]
+    .map((pkg: LostPackage): NotLoaded => ({ ...pkg, kind: pkg.kind ?? kindOf(pkg.rule) }))
+    .sort((a, b) => (a.name < b.name ? -1 : 1));
+  const catalog = composeServerCatalog(
+    answer.admitted,
+    answer.refused,
+    answer.register,
+    answer.unloaded,
+    (engine) => inUse(choice, engine),
+    notLoaded,
   );
   installServerCatalog(catalog);
   recordProviderPackageStates(answer.packages);
+  recordNotLoaded(notLoaded, missing.problem);
+  logMissing(missing, gone);
   recordEngineChoice(choice);
   logEngineChoice(ROUTE, choice, catalog);
   return true;

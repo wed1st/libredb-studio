@@ -59,7 +59,9 @@
  * refuses for a cap. The directory's refusals come first, in walk order, then the entry cap, then each package's, by
  * name: every package is read even past the entry cap, so one run prints every refusal. Otherwise it writes the lock
  * through a temporary file in the same directory and a rename, entries by name and engine ids in order, so the same
- * directory always gives the same bytes, and prints the lock's path and one line per package; exit 0. A directory this
+ * directory always gives the same bytes, and prints the lock's path and one line per package; exit 0. The file an
+ * install left beside the lock to say which packages it left out, `providers.missing.json`
+ * (src/lib/provider-host/providers-missing.ts), is then removed and named, since it spoke of the lock replaced. A directory this
  * user may not write, an `EACCES`, `EPERM` or `EROFS` from the temporary file's open or from the rename, is refused by
  * one sentence and `providers:lock wrote nothing`, exit 1, with no stack. The temporary file is
  * `.providers.lock.json.<pid>.tmp`, opened exclusively: one an earlier run left (killed after its open) is an entry of
@@ -135,6 +137,7 @@ import {
   type ImportKind,
   type LockEntry,
   type LockGrant,
+  MISSING_FILE_NAME,
   type ModuleImport,
   PACKAGE_NAME_FORM,
   PACKAGE_VERSION_FORM,
@@ -151,7 +154,7 @@ import {
  */
 export const USAGE = [
   "Usage: libredb-studio providers lock --dir <absolute directory> [--grants <absolute file>] [--reserved-engines <absolute file>]",
-  "       libredb-studio providers install --set <absolute file> --out <absolute directory> [--grants <absolute file>] [--previous <absolute directory>] [--sigstore-trusted-root <absolute file>] [--owned-out] [--trial] [--report <absolute file>] [--from <absolute file>] [--offline] [--keep <absolute file>] [--registry-seconds <seconds>]",
+  "       libredb-studio providers install --set <absolute file> --out <absolute directory> [--grants <absolute file>] [--previous <absolute directory>] [--sigstore-trusted-root <absolute file>] [--owned-out] [--trial] [--each] [--report <absolute file>] [--from <absolute file>] [--offline] [--keep <absolute file>] [--registry-seconds <seconds>]",
   "       libredb-studio providers catalog --report <absolute file> [--sigstore-trusted-root <absolute file>] [--from <absolute file>] [--offline] [--keep <absolute file>] [--registry-seconds <seconds>]",
   "       (in a checkout of Studio: bun run providers:lock -- with the lock's arguments, bun run providers:install -- with the install's, or bun run providers:catalog -- with the catalog's)",
 ].join("\n");
@@ -591,7 +594,7 @@ function enumerate(root: string): { packages: FoundPackage[]; refusals: string[]
     if (versions.length === 1) packages.push({ name, version: versions[0] as string });
   };
   for (const entry of sorted(fs.readdirSync(root))) {
-    if (entry === LOCK_FILE_NAME) continue;
+    if (entry === LOCK_FILE_NAME || entry === MISSING_FILE_NAME) continue;
     if (!isDirectory(path.join(root, entry))) {
       notAPackage(entry);
       continue;
@@ -779,47 +782,91 @@ export function readGrantsFile(
   return { rows: parseGrantRegister(value, []).packageRows() };
 }
 
+/** A package of the directory that gets no entry in the lock, and why. */
+export interface PackageWithoutEntry {
+  readonly name: string;
+  readonly version: string;
+  /** Whether its own files have no entry, or a row of the grants file is not one for it. */
+  readonly because: "entry" | "grants";
+  /** The lines of its refusal, without the command's name before them. */
+  readonly lines: readonly string[];
+  /** The version the grants file has a row for, where it has none for this one. */
+  readonly rowVersion?: string;
+}
+
+/** A line of a refusal without the command's name, which says nothing where a server tells it. */
+function plainLine(line: string): string {
+  return line.startsWith(`${PREFIX}: `) ? line.slice(PREFIX.length + 2) : line;
+}
+
+/** Why `row` is no grant of `entry`, the rest of a sentence that begins with what it grants; null when it is one. */
+function rowProblem({ engine, package: granted }: RegisterPackageRow, entry: LockEntry): string | null {
+  const { name, version, digest } = granted;
+  if (entry.version !== version) return `and the directory holds ${name} at version ${entry.version}`;
+  if (entry.digest !== digest) {
+    return `under the digest ${digest}, and the directory's ${name} ${version} has the digest ${entry.digest}`;
+  }
+  return entry.engines.includes(engine) ? null : "an engine the package does not serve";
+}
+
 /**
  * `entries` with the grants of `rows`, read from the grants file `file`, each in the entry of its package; or a sentence
  * for each row that names no package of the directory, another version or digest of one, or an engine its entry does
  * not serve, by its index, package, version and engine. A row of a package `grantedElsewhere` names is left out.
+ *
+ * With `leaveOut` a package is no reason to refuse another: one with such a row is handed to it and has no entry. A row
+ * for another version beside one for this version is then not used and printed, since a file that serves an update has
+ * both.
  */
 function grantedEntries(
   file: string,
   entries: readonly LockEntry[],
   rows: readonly RegisterPackageRow[],
   grantedElsewhere: ReadonlySet<string>,
+  leaveOut: ((pkg: PackageWithoutEntry) => void) | null,
 ): { readonly entries: LockEntry[] } | { readonly refusals: string[] } {
   const refusals: string[] = [];
   const grants = new Map<string, LockGrant[]>();
+  const without = new Map<string, string[]>();
+  const hasRow = (name: string, version: string) =>
+    rows.some(({ package: granted }) => granted.name === name && granted.version === version);
   rows.forEach((row, index) => {
-    const { name, version, digest } = row.package;
+    const { name, version } = row.package;
     if (grantedElsewhere.has(name)) return;
-    const grant = `row ${index} grants ${row.engine} of ${name} ${version}`;
+    const line = (problem: string) =>
+      `${PREFIX}: ${file}: row ${index} grants ${row.engine} of ${name} ${version}${problem.startsWith("under") ? "" : ","} ${problem}`;
     const entry = entries.find((candidate) => candidate.name === name);
-    const refusal =
-      entry === undefined
-        ? `${grant}, a package the directory does not hold`
-        : entry.version !== version
-          ? `${grant}, and the directory holds ${name} at version ${entry.version}`
-          : entry.digest !== digest
-            ? `${grant} under the digest ${digest}, and the directory's ${name} ${version} has the digest ${entry.digest}`
-            : entry.engines.includes(row.engine)
-              ? null
-              : `${grant}, an engine the package does not serve`;
-    if (refusal !== null) {
-      refusals.push(`${PREFIX}: ${file}: ${refusal}`);
+    if (entry === undefined) {
+      if (leaveOut === null) refusals.push(line("a package the directory does not hold"));
       return;
     }
-    const reasons = row.reasons === undefined ? {} : { reasons: row.reasons };
-    grants.set(name, [...(grants.get(name) ?? []), { engine: row.engine, grants: row.grants, ...reasons }]);
+    const problem = rowProblem(row, entry);
+    if (problem === null) {
+      const reasons = row.reasons === undefined ? {} : { reasons: row.reasons };
+      grants.set(name, [...(grants.get(name) ?? []), { engine: row.engine, grants: row.grants, ...reasons }]);
+    } else if (leaveOut === null) {
+      refusals.push(line(problem));
+    } else if (entry.version !== version && hasRow(name, entry.version)) {
+      console.log(`${line(problem)}, so the row is not used`);
+    } else {
+      without.set(name, [...(without.get(name) ?? []), line(problem)]);
+    }
   });
   if (refusals.length > 0) return { refusals };
+  for (const { name, version } of entries) {
+    const lines = without.get(name);
+    if (lines === undefined) continue;
+    const other = rows.find(({ package: granted }) => granted.name === name)?.package.version;
+    const rowVersion = other === undefined || hasRow(name, version) ? {} : { rowVersion: other };
+    leaveOut?.({ name, version, because: "grants", lines: lines.map(plainLine), ...rowVersion });
+  }
   return {
-    entries: entries.map((entry) => {
-      const granted = grants.get(entry.name);
-      return granted === undefined ? entry : { ...entry, grants: granted };
-    }),
+    entries: entries
+      .filter((entry) => !without.has(entry.name))
+      .map((entry) => {
+        const granted = grants.get(entry.name);
+        return granted === undefined ? entry : { ...entry, grants: granted };
+      }),
   };
 }
 
@@ -956,7 +1003,9 @@ function sourcedEntries(
  * left out: for the installer the ones the bundled lock holds, which take their grants from their own manifests; the
  * command names none, so it refuses a row of any package the directory does not hold. `reservedEnginesFile` is the
  * command's reserved engines file, when it is not null; the installer passes none, and its `registry` entries are not
- * judged for a reserved engine id.
+ * judged for a reserved engine id. With `leaveOut`, which only the installer of a start passes, a package that gets no
+ * entry, for its own files or for a row of the grants file, is handed to it and the lock holds the others; its
+ * directory is the caller's to remove.
  */
 export function writeLockWithSources(
   directory: string,
@@ -965,6 +1014,7 @@ export function writeLockWithSources(
   refused: (lines: readonly string[]) => void = printRefusal,
   grantedElsewhere: ReadonlySet<string> = new Set(),
   reservedEnginesFile: string | null = null,
+  leaveOut: ((pkg: PackageWithoutEntry) => void) | null = null,
 ): number {
   const refuse = (lines: readonly string[]) => {
     refused(lines);
@@ -989,8 +1039,9 @@ export function writeLockWithSources(
   let entries: LockEntry[] = [];
   for (const pkg of packages) {
     const entry = lockEntryOf(root, pkg);
-    if (Array.isArray(entry)) refusals.push(...entry);
-    else entries.push(entry);
+    if (!Array.isArray(entry)) entries.push(entry);
+    else if (leaveOut === null) refusals.push(...entry);
+    else leaveOut({ ...pkg, because: "entry", lines: entry.map(plainLine) });
   }
   if (grantsFile !== null) {
     // The grants file's refusals follow the directory's; its rows are matched only against a directory read whole.
@@ -998,7 +1049,7 @@ export function writeLockWithSources(
     if ("sentences" in read)
       refusals.push(...read.sentences.map((sentence) => `${PREFIX}: ${grantsFile}: ${sentence}`));
     else if (refusals.length === 0) {
-      const granted = grantedEntries(grantsFile, entries, read.rows, grantedElsewhere);
+      const granted = grantedEntries(grantsFile, entries, read.rows, grantedElsewhere, leaveOut);
       if ("refusals" in granted) refusals.push(...granted.refusals);
       else entries = granted.entries;
     }
@@ -1014,7 +1065,8 @@ export function writeLockWithSources(
     }
   }
   if (refusals.length === 0) {
-    const sourced = sourcedEntries(entries, sources);
+    const held = leaveOut === null ? sources : sources.filter(({ name }) => entries.some((pkg) => pkg.name === name));
+    const sourced = sourcedEntries(entries, held);
     if ("refusals" in sourced) refusals.push(...sourced.refusals);
     else entries = sourced.entries;
   }
@@ -1051,10 +1103,29 @@ export function writeLockWithSources(
     return refuse([unwritableLine(directory, error)]);
   }
   console.log(`Wrote ${lock}`);
+  const missing = path.join(root, MISSING_FILE_NAME);
+  if (fs.existsSync(missing)) {
+    fs.rmSync(missing);
+    console.log(`Removed ${missing}, which spoke of an earlier install`);
+  }
   for (const entry of [...entries].sort((a, b) => (a.name < b.name ? -1 : 1))) {
     console.log(`${entry.name} ${entry.version} ${entry.digest}`);
   }
   return 0;
+}
+
+/**
+ * Takes the entries of `names` out of the lock `writeLockWithSources` wrote into `directory`, and answers how many are
+ * left. Nothing is read or hashed again: the other entries are the ones just written. A name without one is raised.
+ */
+export function dropLockEntries(directory: string, names: readonly string[]): number {
+  const lock = path.join(directory, LOCK_FILE_NAME);
+  const { entries } = JSON.parse(fs.readFileSync(lock, "utf8")) as { readonly entries: readonly LockEntry[] };
+  const absent = names.filter((name) => !entries.some((entry) => entry.name === name));
+  if (absent.length > 0) throw new Error(`${lock} holds no entry for ${absent.join(", ")}`);
+  const left = entries.filter((entry) => !names.includes(entry.name));
+  fs.writeFileSync(lock, serializeProvidersLock(left));
+  return left.length;
 }
 
 export function main(argv: readonly string[]): number {

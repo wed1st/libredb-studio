@@ -344,7 +344,8 @@ With `LIBREDB_DATA_PERSISTENCE=ephemeral` and zero-config bootstrap, a new pod s
 Every pod start, an eviction, a drain or a scale-out included, installs the desired set, so replicas can differ until a planned restart; the rollout view shows each.
 
 **Registry outage.** A pod whose packages are all kept starts without the registry.
-Where one is missing, and unlike section 16, a failed install does not hold the pod: the server starts, serves its bundled packages only, logs the failure at error and names it in the admin and rollout views as `install-failed`, and no boot retries it.
+Where one is missing, and unlike section 16, the pod is not held: the server starts without that package, serves the others, logs what is missing at error and names it in the admin and rollout views, and the next start tries again.
+Only where the set as a whole cannot be installed does it serve its bundled packages alone ([PROVIDER_HOST.md](PROVIDER_HOST.md#installing-from-the-admin-screen)).
 
 **NetworkPolicy.** For what the store does not keep, and for the screen's catalog, Studio's container reads `https://registry.npmjs.org` on TCP 443, which the chart's policy already allows, as in section 16.
 

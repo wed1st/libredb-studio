@@ -62,6 +62,51 @@ describe("ProviderRolloutPanel", () => {
     expect(rows[2]!.textContent).toContain("Not seen for over 10 minutes");
   });
 
+  test("a replica that serves the others says how many packages are missing, with a line for each", () => {
+    const line = (name: string) => ({ rule: "install-kept-gone", sentence: `${name} 1.0.0: no copy of it.` });
+    const short = (name: string, ...names: string[]) =>
+      replica({
+        replica: name,
+        state: "install-failed",
+        failure: { failedDigest: DIGEST_ONE, refusals: names.map(line) },
+      });
+    const answer = rolloutAnswer({
+      replicas: [short("studio-0", "@acme/one"), short("studio-1", "@acme/one", "@acme/two")],
+    });
+    const { getAllByTestId } = render(<ProviderRolloutPanel state={{ kind: "ready", answer }} onRefresh={() => {}} />);
+    const [one, two] = getAllByTestId("provider-replica-row").map((row) => row.textContent);
+    expect(one).toContain("1 provider package not loaded");
+    expect(one).toContain("install-kept-gone: @acme/one 1.0.0: no copy of it.");
+    expect(two).toContain("2 provider packages not loaded");
+    expect(`${one}${two}`).not.toContain("Install failed");
+  });
+
+  test("with a recent replica short of a package, the summary says how many run without some of them", () => {
+    const failure = {
+      failedDigest: DIGEST_ONE,
+      refusals: [{ rule: "install-kept-gone", sentence: "@acme/one 1.0.0: no copy of it." }],
+    };
+    const short = (name: string, more: Partial<Parameters<typeof replica>[0]> = {}) =>
+      replica({ replica: name, state: "install-failed", failure, ...more });
+    const summaryOf = (...replicas: ReturnType<typeof replica>[]) => {
+      const { container, unmount } = render(
+        <ProviderRolloutPanel state={{ kind: "ready", answer: rolloutAnswer({ replicas }) }} onRefresh={() => {}} />,
+      );
+      const said = container.querySelector("p")!.textContent;
+      unmount();
+      return said;
+    };
+    const every = "Every replica seen in the last 10 minutes that has not stopped runs the desired set, version 2";
+    expect(summaryOf(replica(), short("studio-1"))).toBe(`${every}, 1 of them without some of its provider packages.`);
+    expect(summaryOf(short("studio-1"), short("studio-2"))).toBe(
+      `${every}, 2 of them without some of its provider packages.`,
+    );
+    // One that has not been seen for longer, or has stopped, is not one of them.
+    expect(summaryOf(replica(), short("studio-old", { recent: false }), short("studio-2", { state: "stopped" }))).toBe(
+      `${every}.`,
+    );
+  });
+
   test("a replica that stopped gracefully is listed as Stopped, not as an error, and leaves no restart required", () => {
     const answer = rolloutAnswer({
       replicas: [

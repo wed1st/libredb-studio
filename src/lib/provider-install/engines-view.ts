@@ -9,8 +9,10 @@
  */
 import { inPickerOrder } from "@/lib/catalog/engine-order";
 import { type EngineChoice, enginesOfEntries, inUse, type PackageOnServer } from "@/lib/provider-host/engine-choice";
+import type { NotLoaded } from "@/lib/provider-host/not-loaded";
 import type { ProviderPackageState } from "@/lib/provider-host/package-states";
 import type { ProviderSetHistoryRow, ProviderSetVersion, StoredReplica } from "@/lib/storage/types";
+import { canBeUsed } from "./engine-counts";
 import type { EngineCopy, EngineRow, EngineVersion } from "./engines-answer-types";
 import { replicaFailure } from "./replica-report";
 import { RECENT_REPLICA_MS } from "./restart-cost";
@@ -54,8 +56,6 @@ export function enginesOf(
   return entries === null ? { types: everyEngine(packages), absent: [] } : enginesOfEntries(entries, packages);
 }
 
-const canBeUsed = ({ state }: ProviderPackageState) => state !== "refused";
-
 /** The engines `choice` has in use, of the packages that can be used. */
 export const enginesRunning = (choice: EngineChoice, packages: readonly ProviderPackageState[]): string[] =>
   everyEngine(packages.filter(canBeUsed)).filter((engine) => inUse(choice, engine));
@@ -71,9 +71,64 @@ export interface EngineNames {
   readonly products: readonly string[];
 }
 
+/** A package this process has, or one the newest version installs. */
+export type KnownPackage = PackageOnServer & Pick<EngineRow, "state">;
+
+/** A package the newest version installs that this process has not. */
+export interface AwaitedPackage extends KnownPackage {
+  readonly directory: "operator";
+  readonly state: "waiting" | "not-loaded";
+  /** What its engines are called, by id. */
+  readonly names: ReadonlyMap<string, EngineNames>;
+}
+
+/** What the next start has in place of what this process has, where starts install from the store. */
+export interface NextStart {
+  readonly awaited: readonly AwaitedPackage[];
+  /** The packages it has no more, by name. */
+  readonly leaving: ReadonlySet<string>;
+  /** The version it has of each package here that it has in another one. */
+  readonly changed: ReadonlyMap<string, string>;
+}
+
+/** Where no start installs from the store, the next one has what this one has. */
+export const SAME_START: NextStart = { awaited: [], leaving: new Set(), changed: new Map() };
+
+/** What the start after `states` has, `content` being what the newest version holds and `awaited` what it brings. */
+export function nextStart(
+  states: readonly ProviderPackageState[],
+  content: SetVersionContent,
+  awaited: readonly AwaitedPackage[],
+): NextStart {
+  const versions = new Map(content.packages.map(({ name, version }) => [name, version]));
+  const installed = states.filter(({ directory }) => directory === "operator");
+  return {
+    awaited,
+    leaving: new Set(installed.filter(({ name }) => !versions.has(name)).map(({ name }) => name)),
+    changed: new Map(
+      installed.flatMap(({ name, version }) => {
+        const next = versions.get(name);
+        return next === undefined || next === version ? [] : [[name, next] as const];
+      }),
+    ),
+  };
+}
+
+/** The packages the next start has. */
+export const packagesNext = (
+  states: readonly ProviderPackageState[],
+  { leaving, awaited }: NextStart,
+): readonly KnownPackage[] => [
+  ...states.filter(({ directory, name }) => directory === "bundled" || !leaving.has(name)),
+  ...awaited,
+];
+
 /** The facts the rows are drawn from. */
 export interface RowFacts {
   readonly states: readonly ProviderPackageState[];
+  readonly next: NextStart;
+  /** The installed packages this process did not load. */
+  readonly notLoaded: readonly NotLoaded[];
   /** The engines this process serves. */
   readonly served: ReadonlyMap<string, EngineNames>;
   /** The engines on this server that are not in use. */
@@ -88,33 +143,40 @@ export interface RowFacts {
 
 /**
  * One row for each package name, by the display names of its engines. A package of the operator's directory with the name
- * of a bundled one is never served, so the bundled one's row stands for the name. An engine of a refused package has no
- * name here but its id, and is not in use, also where another package serves that id.
+ * of a bundled one is never served, so the bundled one's row stands for the name. To a person a refused one of the
+ * operator's directory is not loaded, like one an install left out. An engine of a refused package is not in use, also
+ * where another package serves that id, and has no name but its id where its description was not read.
  */
-export function engineRows({ states, served, unused, choice, connected, sampled }: RowFacts): EngineRow[] {
+export function engineRows(facts: RowFacts): EngineRow[] {
+  const { states, next, notLoaded, served, unused, choice, connected, sampled } = facts;
   const saved = new Map(choice?.map((entry) => [entry.package, entry.inUse]));
+  const refused = new Map(notLoaded.map(({ name, engines }) => [name, engines]));
   const shipped = new Set(states.filter(({ directory }) => directory === "bundled").map(({ name }) => name));
-  const rows = states
+  const rows = [...states, ...next.awaited]
     .filter(({ directory, name }) => directory === "bundled" || !shipped.has(name))
     .map((pkg): EngineRow => {
       const isRefused = pkg.state === "refused";
-      const engines = pkg.engines.map((id) => {
-        const { name, products } = (isRefused ? undefined : (served.get(id) ?? unused.get(id))) ?? {
-          name: id,
-          products: [],
-        };
-        return { id, name, products, inUse: !isRefused && served.has(id) };
-      });
       const isOperators = pkg.directory === "operator";
+      const namesOf = (id: string) => {
+        if ("names" in pkg) return pkg.names.get(id);
+        if (isOperators && isRefused) return refused.get(pkg.name)?.find((engine) => engine.id === id);
+        return isRefused ? undefined : (served.get(id) ?? unused.get(id));
+      };
+      const engines = pkg.engines.map((id) => {
+        const { name, products } = namesOf(id) ?? { name: id, products: [] };
+        return { id, name, products, inUse: !isRefused && !("names" in pkg) && served.has(id) };
+      });
       const samples = pkg.engines.some((id) => sampled.has(id));
       return {
         package: pkg.name,
         engines,
         origin: isOperators ? "operator" : "studio",
-        state: pkg.state,
+        state: isOperators && isRefused ? "not-loaded" : pkg.state,
         saved: saved.get(pkg.name) ?? null,
         proposed: isOperators || samples || pkg.engines.some((id) => connected.has(id)),
         samples,
+        leaves: isOperators && next.leaving.has(pkg.name),
+        next: (isOperators ? next.changed.get(pkg.name) : undefined) ?? null,
       };
     });
   // The picker's order of names; its two places for engines are not told apart here.
@@ -134,8 +196,16 @@ export interface CopyFacts {
   /** The versions read, newest first. */
   readonly versions: readonly ReadVersion[];
   readonly packages: readonly ProviderPackageState[];
-  /** This process: its name in the store, what it decided at start and whether its boot install failed. */
-  readonly own: { readonly name: string; readonly choice: EngineChoice; readonly installFailed: boolean };
+  readonly next: NextStart;
+  /** Whether a start installs the packages of its version from the store. */
+  readonly installs: boolean;
+  /** This process: its name in the store, what it decided at start, and whether it has none of the packages or not all. */
+  readonly own: {
+    readonly name: string;
+    readonly choice: EngineChoice;
+    readonly installFailed: boolean;
+    readonly isShort: boolean;
+  };
   readonly now: Date;
 }
 
@@ -147,6 +217,8 @@ const CHOICE_RULE = /^(?:set-|install-scope$)/;
 function problemOf(replica: StoredReplica): { problem: EngineCopy["problem"]; failedDigest: string | null } {
   const failure = replicaFailure(replica);
   if (failure === null) return { problem: null, failedDigest: null };
+  // A copy that follows a version beside a failure runs it without some of its packages (./replica-report.ts).
+  if (replica.runningVersion !== null) return { problem: "packages", failedDigest: failure.failedDigest };
   const has = (isRule: (rule: string) => boolean) => failure.refusals.some(({ rule }) => isRule(rule));
   const problem = has((rule) => rule === STORE_RULE)
     ? "store"
@@ -157,10 +229,11 @@ function problemOf(replica: StoredReplica): { problem: EngineCopy["problem"]; fa
 }
 
 /** What kept this process from the newest version when it started. */
-function ownProblem({ source }: EngineChoice, installFailed: boolean): EngineCopy["problem"] {
+function ownProblem({ choice: { source }, installFailed, isShort }: CopyFacts["own"]): EngineCopy["problem"] {
   if (source === "store-unreadable") return "store";
   if (source === "choice-unreadable") return "choice";
-  return installFailed ? "install" : null;
+  if (installFailed) return "install";
+  return isShort ? "packages" : null;
 }
 
 /**
@@ -169,11 +242,16 @@ function ownProblem({ source }: EngineChoice, installFailed: boolean): EngineCop
  * applies all the same. Of this process the engines are known from its start. A newest version that cannot be read is
  * no version a copy can wait for.
  */
-export function engineCopies({ replicas, versions, packages, own, now }: CopyFacts): EngineCopy[] {
+export function engineCopies({ replicas, versions, packages, next, installs, own, now }: CopyFacts): EngineCopy[] {
   const [newest] = versions;
-  const usable = packages.filter(canBeUsed);
-  const wanted =
-    newest === undefined ? everyEngine(usable) : newest.content && enginesOf(newest.content.choice, usable).types;
+  const usable = [...packages, ...next.awaited].filter(canBeUsed);
+  // A start installs what its version names and no other package of the store's.
+  const enginesIn = (content: SetVersionContent | null) => {
+    const installed = new Set(content?.packages.map(({ name }) => name));
+    const has = ({ directory, name }: KnownPackage) => directory === "bundled" || !installs || installed.has(name);
+    return enginesOf(content?.choice ?? null, usable.filter(has)).types;
+  };
+  const wanted = newest?.content === null ? null : enginesIn(newest?.content ?? null);
   const isOther = (types: readonly string[]) => wanted !== null && !areSame(types, wanted);
   const copies = replicas
     .filter(({ state, seenAt }) => state !== "stopped" && now.getTime() - Date.parse(seenAt) <= RECENT_REPLICA_MS)
@@ -182,19 +260,19 @@ export function engineCopies({ replicas, versions, packages, own, now }: CopyFac
       const { problem, failedDigest } = problemOf(replica);
       const digest = replica.runningDigest ?? failedDigest;
       const followed = versions.find((line) => line.content !== null && line.row.digest === digest);
-      const { types } = enginesOf(followed?.content?.choice ?? null, usable);
+      const types = enginesIn(followed?.content ?? null);
       const version = replica.runningVersion ?? (followed?.content?.choice ? followed.version : null);
       // What a version this server cannot read has in use is not known, only that it is another one.
       const isUnknown = followed === undefined && version !== null;
       const waits = isUnknown ? wanted !== null && version !== newest?.version : isOther(types);
       return { name: replica.replica, version, waits, problem, seenAt: replica.seenAt };
     });
-  const { choice, installFailed } = own;
+  const { choice } = own;
   const mine: EngineCopy = {
     name: own.name,
     version: choice.source === "stored" ? choice.version : null,
     waits: isOther(enginesRunning(choice, packages)),
-    problem: ownProblem(choice, installFailed),
+    problem: ownProblem(own),
     seenAt: now.toISOString(),
   };
   return [...copies, mine].sort((a, b) => (a.name < b.name ? -1 : 1));
@@ -219,7 +297,8 @@ export interface HistoryFacts {
   readonly versions: readonly ReadVersion[];
   /** Whether no version is below them; otherwise the last of them is no line and only compared with. */
   readonly areAll: boolean;
-  readonly packages: readonly ProviderPackageState[];
+  /** Those the next start has. */
+  readonly packages: readonly KnownPackage[];
   readonly nameOf: (engine: string) => string;
   /** The engines this process has in use, which a way back is compared with where the newest version cannot be read. */
   readonly running: readonly string[];
@@ -295,7 +374,8 @@ const entriesOf = (content: SetVersionContent | null) =>
 /**
  * What a save writes over `newest`: an entry for each row, ticked or not, and the entries of packages that are not on
  * this server as they are. The row of a refused package is nobody's to change: it keeps the entry it has, and gets what
- * the page proposes for it where it has none.
+ * the page proposes for it where it has none. A package that leaves gets none: an entry would have it in use in a
+ * version that does not install it.
  */
 export function savedChoice(
   ticked: ReadonlySet<string>,
@@ -304,7 +384,8 @@ export function savedChoice(
 ): ChoiceContent {
   const entries = entriesOf(newest);
   for (const row of rows) {
-    entries.set(row.package, row.state === "refused" ? (row.saved ?? row.proposed) : ticked.has(row.package));
+    if (row.leaves) entries.delete(row.package);
+    else entries.set(row.package, row.state === "refused" ? (row.saved ?? row.proposed) : ticked.has(row.package));
   }
   return choiceOver(newest, entries);
 }

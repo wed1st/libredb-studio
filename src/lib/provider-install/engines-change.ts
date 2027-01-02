@@ -10,7 +10,7 @@ import type { BoundedJson } from "@/lib/api/bounded-json";
 import { type AuditReason, emitAuditEvent } from "@/lib/audit";
 import { ProviderSetConflict, ProviderSetRowError, type ProviderSetStore } from "@/lib/storage/types";
 import { isJsonObject } from "./document-forms";
-import { engineTotal } from "./engine-counts";
+import { canBeTicked, canBeUsed, engineTotal } from "./engine-counts";
 import type { NewestVersion } from "./engines-answer-types";
 import {
   accessOf,
@@ -30,6 +30,7 @@ import {
   type ChoiceContent,
   enginesOf,
   newestContent,
+  packagesNext,
   type ReadVersion,
   readVersion,
   savedChoice,
@@ -38,6 +39,7 @@ import {
 import type { ScreenAnswer } from "./screen";
 import { choiceDocument } from "./set";
 import { readStoredSet } from "./stored-set";
+import { readWaitingEngines } from "./waiting";
 
 const ROUTE = "POST /api/admin/engines";
 
@@ -106,10 +108,14 @@ function refusedAccess(access: ReadOnlyAccess, reading: EnginesReading): Refusal
   return readOnly(readOnlySentence(access, { rows, running, newest: versions[0]?.version ?? 0 }));
 }
 
+/** The packages the next start has, which is when a save applies. */
+const nextPackages = ({ packages, next }: EnginesReading) => packagesNext(packages, next);
+
 /** What a save of `inUse` writes over the newest version, or why it writes nothing. */
 function savedContent(inUse: readonly string[], { rows, versions }: EnginesReading): ChoiceContent | Refusal {
   const newest = versions[0]?.content ?? null;
-  const known = new Set([...rows, ...(newest?.choice ?? [])].map((entry) => entry.package));
+  const known = new Set([...(newest?.choice ?? []), ...rows].map((entry) => entry.package));
+  for (const row of rows) if (row.leaves) known.delete(row.package);
   const unknown = inUse.find((name) => !known.has(name));
   if (unknown !== undefined) {
     const error = `No provider package of this server or of the saved choice has the name ${unknown}.`;
@@ -122,16 +128,17 @@ const unchanged = (version: number) =>
   invalid(400, "choice-unchanged", `Version ${version} already has these engines in use.`);
 
 /** What adding the package `name` writes over the newest version, or why it writes nothing. */
-function addedContent(name: string, { rows, versions, packages }: EnginesReading): ChoiceContent | Refusal {
+function addedContent(name: string, reading: EnginesReading): ChoiceContent | Refusal {
+  const { rows, versions } = reading;
   const row = rows.find((candidate) => candidate.package === name);
-  if (row === undefined || row.state === "refused") {
+  if (row === undefined || !canBeTicked(row)) {
     return invalid(400, "choice-unknown", `No provider package that can be added has the name ${name}.`);
   }
   const [newest] = versions;
   // Without a choice every engine is in use, and a choice of this one alone would take the others out of it.
   if (!newest?.content?.choice) return invalid(400, "choice-unchanged", "Every engine is in use already.");
   const content = addedChoice(name, newest.content);
-  const count = (entries: ChoiceContent["choice"]) => enginesOf(entries, packages).types.length;
+  const count = (entries: ChoiceContent["choice"]) => enginesOf(entries, nextPackages(reading)).types.length;
   // A package of the operator's is in use without an entry, and one that only says so is no version of its own.
   return count(content.choice) === count(newest.content.choice) ? unchanged(newest.version) : content;
 }
@@ -162,8 +169,10 @@ async function versionOf(
 async function restoredContent(
   version: number,
   store: ProviderSetStore,
-  { packages, versions, areAll }: EnginesReading,
+  reading: EnginesReading,
 ): Promise<ChoiceContent | Refusal> {
+  const { versions, areAll } = reading;
+  const packages = nextPackages(reading);
   const read = await readFurther(store, { versions, areAll }, (so) => newestContent(so.versions) !== null);
   const newest = newestContent(read.versions);
   if (version === 0) return wayBack(0, null, newest, packages);
@@ -173,14 +182,14 @@ async function restoredContent(
   return wayBack(version, line.content, newest, packages);
 }
 
-/** Whether a package `content` has in use is on this server and was not refused. */
+/** Whether a package `content` has in use is one the next start has and can be used. */
 function hasUsableEngine({ choice }: ChoiceContent, { rows }: EnginesReading): boolean {
   const inUse = new Set(choice.filter((entry) => entry.inUse).map((entry) => entry.package));
-  return rows.some((row) => inUse.has(row.package) && row.state !== "refused");
+  return rows.some((row) => inUse.has(row.package) && canBeUsed(row) && !row.leaves);
 }
 
 /** What a change came to: the version it wrote and the facts of its audit event, or why it wrote none. */
-type Outcome = Refusal | { readonly target: string; readonly details: string };
+type Outcome = Refusal | { readonly target: string; readonly details: string; readonly store: ProviderSetStore };
 
 /** Carries out `request`. */
 async function change(request: EnginesRequest, user: string, deps: EnginesDependencies): Promise<Outcome> {
@@ -214,8 +223,8 @@ async function change(request: EnginesRequest, user: string, deps: EnginesDepend
     throw new Error(`The choice of engines Studio wrote is refused: ${refused.map(({ rule }) => rule).join(", ")}`);
   }
 
-  const before = enginesOf(newest?.content?.choice ?? null, reading.packages).types;
-  const after = enginesOf(content.choice, reading.packages).types;
+  const before = enginesOf(newest?.content?.choice ?? null, nextPackages(reading)).types;
+  const after = enginesOf(content.choice, nextPackages(reading)).types;
   const target = `${after.length} of ${engineTotal(reading.rows)} engines`;
   const save = {
     ...written,
@@ -229,7 +238,7 @@ async function change(request: EnginesRequest, user: string, deps: EnginesDepend
   if (row instanceof Refusal) return row;
   const added = after.filter((id) => !before.includes(id)).length;
   const removed = before.filter((id) => !after.includes(id)).length;
-  return { target, details: `version ${row.version} digest ${row.digest} added ${added} removed ${removed}` };
+  return { target, details: `version ${row.version} digest ${row.digest} added ${added} removed ${removed}`, store };
 }
 
 /** The save itself failed, and nobody knows whether the store wrote it. */
@@ -273,6 +282,7 @@ export async function changeEngines(read: BoundedJson, user: string, deps: Engin
       return outcome.answer;
     }
     audit(user, outcome.target, { details: outcome.details });
+    await readWaitingEngines(async () => outcome.store);
   } catch (error) {
     if (error instanceof SaveUnconfirmed) {
       audit(user, ROUTE, { reason: "engine_choice_unavailable" });

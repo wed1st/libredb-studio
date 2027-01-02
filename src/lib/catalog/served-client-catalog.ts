@@ -59,9 +59,10 @@ import {
   serverCatalogBootUnfinished,
   notInUseEngines,
   servedEngines,
-  unavailableEngines,
+  unavailableNow,
 } from "@/lib/db/server-catalog";
 import { servedLanguageData } from "@/lib/db/operations/served-language-data";
+import { waitingEngines } from "@/lib/provider-host/waiting-engines";
 import showcaseOrder from "../../../distribution/showcase-order.json";
 
 /** The showcase order the distribution states, read once: a malformed file stops the module's load by name. */
@@ -121,14 +122,18 @@ function composedOnce<T>(
   return composed;
 }
 
-/** Each client catalog of this module instance, by the Map of served records it was composed from. */
-const SERVED = new WeakMap<ReadonlyMap<string, EngineRecord>, ServedClientCatalog>();
+/**
+ * Each client catalog of this module instance, by the Map of served records it was composed from, one for each list of
+ * the engines that wait for the restart (`waitingEngines`), which changes while the process runs.
+ */
+const SERVED = new WeakMap<ReadonlyMap<string, EngineRecord>, WeakMap<object, ServedClientCatalog>>();
 
 /** Each login page's facts of this module instance, by the Map of served records they were composed from. */
 const LOGIN = new WeakMap<ReadonlyMap<string, EngineRecord>, LoginCatalogFacts>();
 
 /**
- * The served catalog's client catalog, its canonical text and its entity tag, composed once per installed catalog.
+ * The served catalog's client catalog, its canonical text and its entity tag, composed once per installed catalog and
+ * list of engines that wait for the restart.
  *
  * @throws {ClientCatalogOrderError} While boot has begun and not yet installed the server's engine catalog.
  * @throws {ClientCatalogBootUnfinishedError} After a boot that ended by an error before it installed the catalog.
@@ -137,18 +142,27 @@ const LOGIN = new WeakMap<ReadonlyMap<string, EngineRecord>, LoginCatalogFacts>(
  *   whose facet offers words the entry does not carry.
  */
 export function servedClientCatalog(): ServedClientCatalog {
-  return composedOnce(SERVED, "The client catalog was", (engines) => {
-    const packs = clientPacksOf(composeDeclaredLanguages(servedLanguageData()));
-    const catalog = clientCatalogOf(
-      engines,
-      unavailableEngines(),
-      (record) => agentRailOf(record, packs),
-      notInUseEngines().values(),
-    );
-    const text = canonicalJsonText(catalog, "client catalog");
-    const etag = `"${createHash("sha256").update(text).digest("hex")}"`;
-    return Object.freeze({ catalog, text, etag });
-  });
+  const byWaiting = composedOnce(SERVED, "The client catalog was", () => new WeakMap<object, ServedClientCatalog>());
+  const waiting = waitingEngines();
+  const known = byWaiting.get(waiting);
+  if (known !== undefined) return known;
+  const composed = composeClientCatalog(servedEngines());
+  byWaiting.set(waiting, composed);
+  return composed;
+}
+
+/** The client catalog of `engines`, with the engines this server does not serve now. */
+function composeClientCatalog(engines: ReadonlyMap<string, EngineRecord>): ServedClientCatalog {
+  const packs = clientPacksOf(composeDeclaredLanguages(servedLanguageData()));
+  const catalog = clientCatalogOf(
+    engines,
+    unavailableNow(),
+    (record) => agentRailOf(record, packs),
+    notInUseEngines().values(),
+  );
+  const text = canonicalJsonText(catalog, "client catalog");
+  const etag = `"${createHash("sha256").update(text).digest("hex")}"`;
+  return Object.freeze({ catalog, text, etag });
 }
 
 /**

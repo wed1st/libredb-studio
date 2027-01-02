@@ -20,7 +20,7 @@ import { logger } from "@/lib/logger";
 import { decodeJson, readBoundedFile } from "@/lib/provider-host/provider-artifact";
 import { within } from "@/lib/settings/wait";
 import type { KeptPackage, ProviderSetStore } from "@/lib/storage/types";
-import { keptEnginesText, readKeptEngines } from "./kept-engines";
+import { type KeptEngine, keptEnginesText, readKeptEngines } from "./kept-engines";
 import {
   PACK_FILE_CAP,
   type PackCatalog,
@@ -51,9 +51,24 @@ export interface HandedPack {
   readonly pack: { readonly content: ProviderPack; readonly file: string } | null;
   /** The version of the catalog the store holds, which any other replaces when this one was not proven. */
   readonly heldCatalog: string | undefined;
+  /** When the catalog the store holds was kept, ISO-8601 UTC. */
+  readonly catalogKeptAt: string | undefined;
+  /** The packages the store has a row of, by name: whether its archive is the one the set pins, and its engines. */
+  readonly rows: ReadonlyMap<string, KeptRow>;
 }
 
-const NOTHING_HANDED: HandedPack = { pack: null, heldCatalog: undefined };
+/** What the store's row of a package says of it. */
+interface KeptRow {
+  readonly isWhole: boolean;
+  readonly engines: readonly KeptEngine[] | null;
+}
+
+const NOTHING_HANDED: HandedPack = {
+  pack: null,
+  heldCatalog: undefined,
+  catalogKeptAt: undefined,
+  rows: new Map(),
+};
 
 /** Whether `archive` is the Base64 of the bytes `integrity` is the sha512 of, and the one form of it a pack takes. */
 function isArchiveOf(archive: string, integrity: string): boolean {
@@ -105,15 +120,28 @@ export async function handKept(
     );
     if (rows.length === 0) return known;
     const catalog = rows.find(({ name }) => name === CATALOG_PACKAGE);
-    known = { pack: null, heldCatalog: catalog?.version };
     const held = wanted.flatMap((pkg) => {
       const row = wholeArchive(rows, pkg);
       if (row === undefined) return [];
       return [{ name: pkg.name, version: pkg.version, integrity: pkg.integrity, archive: row.archive }];
     });
-    const isKept = (pkg: ProviderSetPackage) =>
-      rows.some(({ name, version }) => name === pkg.name && version === pkg.version);
-    const missing = wanted.filter((pkg) => !held.some(({ name }) => name === pkg.name) && (isApplied || isKept(pkg)));
+    const keptRow = (pkg: ProviderSetPackage) =>
+      rows.find(({ name, version }) => name === pkg.name && version === pkg.version);
+    const isWhole = (pkg: ProviderSetPackage) => held.some(({ name }) => name === pkg.name);
+    const missing = wanted.filter((pkg) => !isWhole(pkg) && (isApplied || keptRow(pkg) !== undefined));
+    known = {
+      pack: null,
+      heldCatalog: catalog?.version,
+      catalogKeptAt: catalog?.keptAt,
+      rows: new Map(
+        wanted.flatMap((pkg): (readonly [string, KeptRow])[] => {
+          const row = keptRow(pkg);
+          return row === undefined
+            ? []
+            : [[pkg.name, { isWhole: isWhole(pkg), engines: readKeptEngines(row.engines) }]];
+        }),
+      ),
+    };
     const content = packOf(catalog, held);
     const named = [
       ...(content === null ? [catalog === undefined ? CATALOG_PACKAGE : packageId(catalog)] : []),

@@ -48,7 +48,7 @@ describe("a run over a store that stops answering", () => {
   const UNREAD = "The kept provider packages could not be read, so they are downloaded";
   const NOT_KEPT = "The downloaded provider packages may not have been kept, so the next start may download them again";
   const LATE = { route: "provider-install", error: `No answer within ${KEPT_STORE_MS} ms` };
-  const NOTHING: HandedPack = { pack: null, heldCatalog: undefined };
+  const NOTHING: HandedPack = { pack: null, heldCatalog: undefined, catalogKeptAt: undefined, rows: new Map() };
   let scratch: string;
   let warn: ReturnType<typeof spyOn<typeof logger, "warn">>;
 
@@ -117,6 +117,6 @@ describe("a run over a store that stops answering", () => {
   test("a pack that cannot be written leaves the run without one, and the catalog the store holds stays known", async () => {
     const { store } = silentStore("keepPackages");
     const given = await handKept(store, PINS, path.join(scratch, "gone"), true);
-    expect(given).toEqual({ pack: null, heldCatalog: "1.3.0" });
+    expect([given.pack, given.heldCatalog, [...given.rows.keys()]]).toEqual([null, "1.3.0", [ACME]]);
   });
 });

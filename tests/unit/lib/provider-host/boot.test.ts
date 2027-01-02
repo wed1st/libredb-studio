@@ -31,6 +31,7 @@ import { HELD_EDITOR_LANGUAGES } from "@/lib/db/held-editor-languages";
 import { templateGenerators } from "@/lib/db/query-generators/request-template";
 import {
   forgetServerCatalog,
+  unavailableEngines,
   notInUseEngines,
   serverCatalogBooting,
   serverCatalogBootUnfinished,
@@ -54,16 +55,19 @@ import { decideEngines, engineChoice, forgetEngineChoice } from "@/lib/provider-
 import { MANIFEST_FILE_NAME } from "@/lib/provider-host/provider-artifact";
 import { forgetPackageDirectories, packagesInStack } from "@/lib/provider-host/package-directories";
 import { type ProviderPackageState, providerPackageStates } from "@/lib/provider-host/package-states";
+import { notLoadedPackages, notLoadedProblem } from "@/lib/provider-host/not-loaded";
 import { adoptInstalledProvidersDirectory, forgetProvidersDirectory } from "@/lib/provider-host/providers-dir";
+import { missingText } from "@/lib/provider-host/providers-missing";
 import {
   forgetProviderInstallOutcome,
+  missingOfFailure,
   providerInstallOutcome,
   recordProviderInstallOutcome,
 } from "@/lib/provider-install/install-outcome";
 import type { NewestSet } from "@/lib/provider-install/stored-set";
 import { choiceDocument } from "@/lib/provider-install/set";
 import * as providersLock from "@/lib/provider-host/providers-lock";
-import type { LockEntry } from "@/lib/provider-host/providers-lock-format";
+import { type LockEntry, MISSING_FILE_NAME } from "@/lib/provider-host/providers-lock-format";
 import {
   lockEntryOf,
   removeScratch,
@@ -282,6 +286,12 @@ function servedBy(id: string): string {
   const answer = serverEngine(id);
   return answer.kind === "served" ? answer.engine.source.name : answer.kind;
 }
+
+/** What the server knows of engine `id`, whose package of the operator's directory was refused: the log alone says why. */
+const notLoadedEngine = (id: string) => ({
+  kind: "unavailable",
+  engine: expect.objectContaining({ id, codes: ["not-loaded"], why: "not-loaded" }),
+});
 
 describe("boot admission of the bundled and the operator's providers directories", () => {
   test("boot admits the bundled directory's packages before the operator's, and refuses an operator package serving a bundled package's engine", async () => {
@@ -539,11 +549,7 @@ describe("boot admission of the bundled and the operator's providers directories
       logs.restore();
     }
     expect(providerPackageStates().flatMap((pkg) => pkg.reservedWithoutLine)).toEqual([]);
-    expect<unknown>(serverEngine(claimant.id)).toEqual({
-      kind: "unavailable",
-      id: claimant.id,
-      codes: ["PROVIDER_CATALOG_CONFLICT"],
-    });
+    expect<unknown>(serverEngine(claimant.id)).toEqual(notLoadedEngine(claimant.id));
     expect(servedBy(shipped.id)).toBe(shipped.name);
     expect(servedBy(quiet.id)).toBe(quiet.name);
   });
@@ -1058,11 +1064,7 @@ describe("boot admission", () => {
       logs.restore();
     }
     expect(servedBy(good.id)).toBe(good.name);
-    expect<unknown>(serverEngine(tampered.id)).toEqual({
-      kind: "unavailable",
-      id: tampered.id,
-      codes: ["PROVIDER_DIGEST_MISMATCH"],
-    });
+    expect<unknown>(serverEngine(tampered.id)).toEqual(notLoadedEngine(tampered.id));
     expect(admitted().map((entry) => entry.name)).toContain(good.name);
     expect(admitted().map((entry) => entry.name)).not.toContain(tampered.name);
   });
@@ -1091,11 +1093,7 @@ describe("boot admission", () => {
     } finally {
       logs.restore();
     }
-    expect<unknown>(serverEngine(unheld.id)).toEqual({
-      kind: "unavailable",
-      id: unheld.id,
-      codes: ["PROVIDER_SCHEMA_INVALID"],
-    });
+    expect<unknown>(serverEngine(unheld.id)).toEqual(notLoadedEngine(unheld.id));
   });
 
   test("a package's own query dialect is admitted at boot and served with its row, its tabs opening under its name", async () => {
@@ -1201,11 +1199,7 @@ describe("boot admission", () => {
     } finally {
       logs.restore();
     }
-    expect<unknown>(serverEngine(unshared.id)).toEqual({
-      kind: "unavailable",
-      id: unshared.id,
-      codes: ["PROVIDER_SCHEMA_INVALID"],
-    });
+    expect<unknown>(serverEngine(unshared.id)).toEqual(notLoadedEngine(unshared.id));
     expect(admitted().map((entry) => entry.name)).not.toContain(unshared.name);
   });
 
@@ -1269,7 +1263,15 @@ describe("boot admission", () => {
     adoptInstalledProvidersDirectory(installed);
     recordProviderInstallOutcome({
       bootedAt: "2026-12-15T00:00:00.000Z",
-      served: { version: 7, digest, directory: installed },
+      served: {
+        version: 7,
+        digest,
+        directory: installed,
+        packages: [
+          { name: "@acme/provider-in", version: "1.0.0", engines: [{ id: "acmein", name: "In", products: [] }] },
+        ],
+        missing: { packages: [], problem: null },
+      },
       applied: { version: 7, digest },
       failure: null,
     });
@@ -1285,7 +1287,13 @@ describe("boot admission", () => {
         bootedAt: "2026-12-15T00:00:00.000Z",
         served: null,
         applied: null,
-        failure: { failedDigest: digest, refusals: [{ rule: "install-directory-refused", sentence }] },
+        failure: {
+          failedDigest: digest,
+          refusals: [{ rule: "install-directory-refused", sentence }],
+          missing: [
+            expect.objectContaining({ name: "@acme/provider-in", rule: "install-directory-refused", sentence }),
+          ],
+        },
       });
       expect(logs.error.mock.calls).toEqual([
         [
@@ -1570,11 +1578,7 @@ describe("boot admission", () => {
       logs.restore();
     }
     for (const pkg of [first, second]) {
-      expect<unknown>(serverEngine(pkg.id)).toEqual({
-        kind: "unavailable",
-        id: pkg.id,
-        codes: ["PROVIDER_CATALOG_CONFLICT"],
-      });
+      expect<unknown>(serverEngine(pkg.id)).toEqual(notLoadedEngine(pkg.id));
     }
     expect(servedBy(quiet.id)).toBe(quiet.name);
   });
@@ -1603,11 +1607,7 @@ describe("boot admission", () => {
       logs.restore();
     }
     for (const pkg of [first, second]) {
-      expect<unknown>(serverEngine(pkg.id)).toEqual({
-        kind: "unavailable",
-        id: pkg.id,
-        codes: ["PROVIDER_CATALOG_CONFLICT"],
-      });
+      expect<unknown>(serverEngine(pkg.id)).toEqual(notLoadedEngine(pkg.id));
     }
     expect(servedBy(quiet.id)).toBe(quiet.name);
   });
@@ -2213,7 +2213,7 @@ describe("the engines the server's list puts in use", () => {
   const THROWS = 'throw new Error("planted");';
   const IN_USE = "Engines in use";
   const UNKNOWN = "LIBREDB_ENABLED_PROVIDERS names engines this server does not have";
-  const NONE = "LIBREDB_ENABLED_PROVIDERS names no engine this server has, so no connection can be opened";
+  const NONE = "LIBREDB_ENABLED_PROVIDERS names no engine that was loaded, so no connection can be opened";
 
   /** Boots over the directories under `listed` and answers the lines of the choice, each with its level. */
   async function boot(listed: string | undefined, bundled: string, operator?: string, admit = admitProvidersAtBoot) {
@@ -2317,6 +2317,33 @@ describe("the engines the server's list puts in use", () => {
     expect(servedBy(gone.id)).toBe("unavailable");
   });
 
+  test("a list that names an installed engine alone whose package was left out logs it, and refuses an open by that", async () => {
+    const [bundled, operator] = [freshProviders(), freshProviders()];
+    const [one] = writePackages(bundled, [{}]) as [Written];
+    writeLock(operator, []);
+    const left = {
+      name: "@acme/left",
+      version: "3.0.0",
+      rule: "install-kept-gone",
+      sentence: "gone",
+      about: {},
+      engines: [{ id: "acmeleft", name: "Left", products: [] }],
+    };
+    fs.writeFileSync(path.join(operator, MISSING_FILE_NAME), missingText([left]));
+    expect(await boot("acmeleft", bundled, operator)).toEqual({
+      ...QUIET,
+      error: [[NONE, undefined, { route, unknown: [], notLoaded: ["acmeleft"] }]],
+    });
+    expect(servedEngineRefusal(one.id)?.message).toStartWith(
+      'LIBREDB_ENABLED_PROVIDERS names "acmeleft", and its provider package was not loaded when Studio started',
+    );
+    forgetServerCatalog();
+    forgetProvidersDirectory();
+    expect((await boot(`${one.id},acmeleft`, bundled, operator)).info).toEqual([
+      [IN_USE, { route, source: "variable", inUse: [one.id], notInUse: [], notLoaded: ["acmeleft"] }],
+    ]);
+  });
+
   test("the VS Code backend's boot reads no list: every engine is in use, whatever the variable holds", async () => {
     const bundled = freshProviders();
     const [one] = writePackages(bundled, [{}]) as [Written];
@@ -2333,7 +2360,13 @@ describe("the engines the server's list puts in use", () => {
     adoptInstalledProvidersDirectory(installed);
     recordProviderInstallOutcome({
       bootedAt: "2026-12-15T00:00:00.000Z",
-      served: { version: 7, digest: "c".repeat(64), directory: installed },
+      served: {
+        version: 7,
+        digest: "c".repeat(64),
+        directory: installed,
+        packages: [],
+        missing: { packages: [], problem: null },
+      },
       applied: { version: 7, digest: "c".repeat(64) },
       failure: null,
     });
@@ -2464,6 +2497,134 @@ describe("the engines a saved choice puts in use", () => {
     expect(servedEngineRefusal(left.id)?.message).toContain("not in use. An administrator can add it.");
   });
 
+  /** `providers.missing.json` in `directory`, naming a package for each pair of a name and an engine. */
+  function leaveOut(directory: string, ...left: readonly (readonly [name: string, engine: string])[]) {
+    const missing = left.map(([name, id]) => ({
+      name,
+      version: "3.0.0",
+      rule: "install-withdrawn",
+      sentence: "withdrawn",
+      about: {},
+      engines: [{ id, name: `Name of ${id}`, products: [] }],
+    }));
+    fs.writeFileSync(path.join(directory, MISSING_FILE_NAME), missingText(missing));
+  }
+
+  test("a package the operator's directory was left without is not loaded, beside one that is refused, and the others serve", async () => {
+    const [bundled, operator] = [freshProviders(), freshProviders()];
+    const [one] = writePackages(bundled, [marking()]) as [Written];
+    const [own, thrown] = writePackages(operator, [marking(), marking(THROWS)]) as [Written, Written];
+    // One of the missing names the shipped engine, and one is in the lock too.
+    leaveOut(operator, ["@acme/a-left", "acmeleft"], ["@acme/b-shipped", one.id], [own.name, own.id]);
+    const newest = stored([one.name, own.name, thrown.name, "@acme/a-left"], ["@acme/b-shipped"]);
+
+    const lines = await boot(newest, bundled, operator);
+
+    expect([servedBy(one.id), servedBy(own.id)]).toEqual([one.name, own.name]);
+    expect(engineChoice()).toMatchObject({ absent: [], missing: ["@acme/a-left"] });
+    expect(unavailableEngines().get("acmeleft")).toMatchObject({ name: "Name of acmeleft", why: "not-loaded" });
+    expect(unavailableEngines().get(thrown.id)).toMatchObject({ codes: ["not-loaded"], why: "not-loaded" });
+    expect(notLoadedProblem()).toBeNull();
+    const rules = Object.fromEntries(notLoadedPackages().map(({ name, kind, rule }) => [name, [kind, rule]]));
+    expect(rules).toEqual({
+      "@acme/a-left": ["withdrawn", "install-withdrawn"],
+      "@acme/b-shipped": ["withdrawn", "install-withdrawn"],
+      [thrown.name]: ["refused", "PROVIDER_LOAD_FAILED"],
+    });
+    const ofThrown = notLoadedPackages().find(({ name }) => name === thrown.name);
+    expect(ofThrown?.sentence).toContain(thrown.name);
+    // Its manifest was read, so the engine has the name it gives itself.
+    expect(ofThrown?.engines).toEqual([expect.objectContaining({ id: thrown.id })]);
+    expect(ofThrown?.engines[0]?.name).not.toBe(thrown.id);
+    const left = (name: string) => ({
+      route,
+      package: `${name} 3.0.0`,
+      rule: "install-withdrawn",
+      sentence: "withdrawn",
+    });
+    expect(lines.filter(([level]) => level !== "info")).toEqual([
+      [
+        "warn",
+        "A provider package is named as missing and its lock holds it, so the lock's entry is read",
+        { route, package: `${own.name} 3.0.0` },
+      ],
+      ["error", "An installed provider package was not loaded", undefined, left("@acme/a-left")],
+      ["error", "An installed provider package was not loaded", undefined, left("@acme/b-shipped")],
+    ]);
+  });
+
+  test("what this process's own install left out is read from its outcome, and a file nobody can read stops nothing and is logged", async () => {
+    const [bundled, operator] = [freshProviders(), freshProviders()];
+    const [one] = writePackages(bundled, [marking()]) as [Written];
+    const [own] = writePackages(operator, [marking()]) as [Written];
+    fs.writeFileSync(path.join(operator, MISSING_FILE_NAME), "{");
+    const lines = await boot(stored([one.name]), bundled, operator);
+    expect(servedBy(own.id)).toBe(own.name);
+    expect(notLoadedPackages()).toEqual([]);
+    expect(notLoadedProblem()).toBe("/ is not-json");
+    expect(lines.filter(([level]) => level === "error")).toEqual([
+      ["error", expect.stringContaining("cannot be read"), undefined, { route, problem: "/ is not-json" }],
+    ]);
+    forgetServerCatalog();
+    forgetProvidersDirectory();
+    const empty = freshProviders();
+    writeLock(empty, []);
+    const applied = { version: 4, digest: DIGEST };
+    const gone = {
+      name: "@acme/gone",
+      version: "1.0.0",
+      rule: "install-kept-gone",
+      sentence: "gone",
+      about: {},
+      engines: [],
+    };
+    const missing = { packages: [gone], problem: null };
+    recordProviderInstallOutcome({
+      bootedAt: "t",
+      served: { ...applied, directory: empty, packages: [], missing },
+      applied,
+      failure: null,
+    });
+    try {
+      await boot(stored([one.name]), bundled, empty);
+    } finally {
+      forgetProviderInstallOutcome();
+    }
+    expect([notLoadedPackages().map(({ name, kind }) => [name, kind]), notLoadedProblem()]).toEqual([
+      [["@acme/gone", "kept-gone"]],
+      null,
+    ]);
+  });
+
+  test("a package a failed install is without has the reason of the whole, and a refused one names no engine a shipped one has", async () => {
+    const [bundled, operator] = [freshProviders(), freshProviders()];
+    const [one] = writePackages(bundled, [marking()]) as [Written];
+    const [taker] = writePackages(operator, [{ ...marking(), id: one.id }]) as [Written];
+    const refusal = { rule: "install-registry-signature", subject: "@acme/catalog@1.0.0", sentence: "no signature" };
+    const lost = { name: "@acme/lost", version: "1.0.0", engines: [{ id: "acmelost", name: "Lost", products: [] }] };
+    recordProviderInstallOutcome({
+      bootedAt: "t",
+      served: null,
+      applied: null,
+      failure: { failedDigest: DIGEST, refusals: [refusal], missing: missingOfFailure([lost], [refusal]) },
+    });
+    try {
+      await boot(stored([one.name]), bundled, operator);
+    } finally {
+      forgetProviderInstallOutcome();
+    }
+    const found = notLoadedPackages().map(({ name, kind, sentence, engines }) => [
+      name,
+      kind,
+      sentence,
+      engines.map(({ id }) => id),
+    ]);
+    expect(found).toEqual([
+      ["@acme/lost", "whole", "@acme/catalog@1.0.0: no signature", ["acmelost"]],
+      [taker.name, "refused", expect.stringContaining("bundled providers directory"), []],
+    ]);
+  });
+
   test("names the engine of a refused package it puts in use, and logs nothing of new or gone ones where there are none", async () => {
     const bundled = freshProviders();
     const [one, gone] = writePackages(bundled, [marking(), marking(THROWS)]) as [Written, Written];
@@ -2555,7 +2716,12 @@ describe("the engines a saved choice puts in use", () => {
     const applied = { version: 4, digest: DIGEST };
     recordProviderInstallOutcome({
       bootedAt: "2026-12-15T00:00:00.000Z",
-      served: { ...applied, directory: installed },
+      served: {
+        ...applied,
+        directory: installed,
+        packages: [{ name: "@libredb/provider-installed", version: "1.0.0", engines: [] }],
+        missing: { packages: [], problem: null },
+      },
       applied,
       failure: null,
     });
@@ -2564,7 +2730,7 @@ describe("the engines a saved choice puts in use", () => {
     } finally {
       forgetProviderInstallOutcome();
     }
-    expect(engineChoice()).toMatchObject({ types: [one.id], absent: ["@libredb/provider-installed"] });
+    expect(engineChoice()).toMatchObject({ types: [one.id], absent: [], missing: ["@libredb/provider-installed"] });
     expect(ran()).toEqual([one.name]);
   });
 });

@@ -34,6 +34,10 @@
  */
 import { logger } from "@/lib/logger";
 import { emitAuditEvent } from "@/lib/audit";
+import { type NotLoadedKind, notLoadedPackages } from "@/lib/provider-host/not-loaded";
+import { whyAndHelp } from "@/lib/provider-host/not-loaded-sentences";
+import { providersDirectory } from "@/lib/provider-host/providers-dir";
+import type { MissingFacts } from "@/lib/provider-host/missing-engines";
 import type { ProviderPackageState } from "@/lib/provider-host/package-states";
 import {
   ProviderSetConflict,
@@ -62,6 +66,7 @@ import { type CatalogRead, readCatalog, readKeptCatalog, runTrial } from "./scre
 import { INSTALL_UNAVAILABLE_SENTENCES, type InstallUnavailableReason } from "./screen-sentences";
 import type { ProviderSetPackage, SetVersionContent } from "./set";
 import { readStoredSet, refusedPlace, type StoredSetRefusal } from "./stored-set";
+import { readWaitingEngines } from "./waiting";
 
 /** How long a plan may be applied after it is made. */
 const PLAN_LIFETIME_MS = 15 * 60 * 1000;
@@ -611,6 +616,7 @@ export async function applyAnswer(
   try {
     const row = await store.applyProviderPlan({ id, author: user, now });
     audit({ action: "apply", target: row.subject, user, details: `version ${row.version} digest ${row.digest}` });
+    await readWaitingEngines(async () => store);
     const { version, digest, action, subject, author, createdAt } = row;
     return { status: 200, body: { version, digest, action, subject, author, createdAt } };
   } catch (error) {
@@ -711,9 +717,39 @@ export interface BundledInSet {
   readonly bundledIsOlder: boolean;
 }
 
+/** An installed package this process did not load: why and what helps, and the rule and its sentence. */
+export interface NotLoadedStatus extends MissingFacts {
+  readonly name: string;
+  readonly version: string;
+  readonly kind: NotLoadedKind;
+  readonly why: string;
+  readonly helps: string;
+  readonly rule: string;
+  readonly sentence: string;
+}
+
+/** The installed packages this process did not load, `named` putting a name in place of a path in their sentences. */
+function notLoadedStatus(named: (text: string) => string): NotLoadedStatus[] {
+  return notLoadedPackages().map((pkg) => {
+    const answered = { ...pkg, sentence: named(pkg.sentence) };
+    const { name, version, kind, rule, sentence, about } = answered;
+    return { name, version, kind, ...whyAndHelp(answered), rule, sentence, ...about };
+  });
+}
+
+/** `text` without the path of the operator's directory, which a refusal can hold where no installer runs. */
+function withoutDirectory(text: string): string {
+  const directory = providersDirectory();
+  return directory === null ? text : text.replaceAll(directory, "<providers directory>");
+}
+
 /** The `install` member of GET /api/admin/providers. */
 export type InstallStatus =
-  | { readonly mode: "off"; readonly unavailable: InstallUnavailableReason }
+  | {
+      readonly mode: "off";
+      readonly unavailable: InstallUnavailableReason;
+      readonly notLoaded: readonly NotLoadedStatus[];
+    }
   | {
       readonly mode: "store";
       readonly desired: ProviderSetVersionSummary | null;
@@ -724,6 +760,7 @@ export type InstallStatus =
       /** Whether the desired set names no package, so a boot installs nothing for it. */
       readonly desiredIsEmpty: boolean;
       readonly bundledInSet: readonly BundledInSet[];
+      readonly notLoaded: readonly NotLoadedStatus[];
     };
 
 /** The newest version and what it holds, both null for none, or the number of one that cannot be read. */
@@ -747,18 +784,20 @@ async function newestVersion(
 /** The `install` member of GET /api/admin/providers; see the module's docblock. */
 export async function installStatus(deps: Pick<ScreenDependencies, "store" | "packageStates">): Promise<InstallStatus> {
   const unavailable = installUnavailable();
-  if (unavailable !== null) return { mode: "off", unavailable };
+  if (unavailable !== null) return { mode: "off", unavailable, notLoaded: notLoadedStatus(withoutDirectory) };
   const outcome = providerInstallOutcome();
   if (outcome === null)
     throw new Error("The install status was asked for before the boot install recorded its outcome");
   const { row, set, ...unreadable } = await newestVersion(await deps.store());
   const shipped = bundledVersions(deps);
+  const config = providerInstallConfig() as ProviderInstallConfig;
   return {
     mode: "store",
     desired: row === null ? null : summaryOf(row),
     ...unreadable,
     served: outcome.served === null ? null : { version: outcome.served.version, digest: outcome.served.digest },
-    failure: answeredFailure(outcome.failure, providerInstallConfig() as ProviderInstallConfig),
+    failure: answeredFailure(outcome.failure, config),
+    notLoaded: notLoadedStatus((text) => withoutPaths(text, config)),
     desiredIsEmpty: set?.packages.length === 0,
     bundledInSet: (set?.packages ?? []).flatMap(({ name, version }) => {
       const bundledVersion = shipped.get(name);

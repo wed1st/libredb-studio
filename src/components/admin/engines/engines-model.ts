@@ -1,4 +1,4 @@
-import { canBeUsed, engineTotal, enginesWhere } from "@/lib/provider-install/engine-counts";
+import { canBeTicked, canBeUsed, engineTotal, enginesWhere } from "@/lib/provider-install/engine-counts";
 import type {
   EngineChange,
   EngineCopy,
@@ -16,8 +16,12 @@ export type Ticks = Readonly<Record<string, boolean>>;
 /** Whether the newest version can be read. Where it cannot nobody can say what is chosen, and the page draws no tick. */
 export const isReadable = ({ access }: EnginesAnswer) => access.writable || access.reason !== "choice-unreadable";
 
-/** Whether `row` is ticked before anybody touched it: as saved, as proposed before the first save, or as it runs. */
+/**
+ * Whether `row` is ticked before anybody touched it: as saved, as proposed before the first save, or as it runs. One the
+ * next start has no more is not.
+ */
 function isTickedAtFirst({ access, saved }: EnginesAnswer, row: EngineRow): boolean {
+  if (row.leaves) return false;
   if (!access.writable) return row.engines.some(({ inUse }) => inUse);
   if (saved === null) return row.proposed;
   // Without an entry a package of Studio came later and waits for a tick, and one of the operator's is in use.
@@ -27,9 +31,9 @@ function isTickedAtFirst({ access, saved }: EnginesAnswer, row: EngineRow): bool
 export const isTicked = (answer: EnginesAnswer, ticks: Ticks, row: EngineRow) =>
   ticks[row.package] ?? isTickedAtFirst(answer, row);
 
-/** Whether `row` is in use in the newest version: every one before the first choice. */
+/** Whether `row` is in use in the newest version: every one it holds before the first choice. */
 export const isInSaved = (answer: EnginesAnswer, row: EngineRow) =>
-  answer.saved === null || isTickedAtFirst({ ...answer, access: { writable: true } }, row);
+  (answer.saved === null && !row.leaves) || isTickedAtFirst({ ...answer, access: { writable: true } }, row);
 
 const ids = (engines: readonly EngineOfRow[]) => engines.map(({ id }) => id);
 
@@ -50,8 +54,8 @@ export function countTicks(answer: EnginesAnswer, ticks: Ticks): TickCounts {
     total: engineTotal(rows),
     ticked: enginesWhere(rows, isOn).length,
     change: {
-      comes: ids(enginesWhere(rows, (row) => canBeUsed(row) && isOn(row) && !isInSaved(answer, row))),
-      goes: ids(enginesWhere(rows, (row) => canBeUsed(row) && !isOn(row) && isInSaved(answer, row))),
+      comes: ids(enginesWhere(rows, (row) => canBeTicked(row) && isOn(row) && !isInSaved(answer, row))),
+      goes: ids(enginesWhere(rows, (row) => canBeTicked(row) && !isOn(row) && isInSaved(answer, row))),
     },
     hasUsable: rows.some((row) => canBeUsed(row) && isOn(row)),
   };
@@ -65,7 +69,7 @@ export function isSomethingToSave(answer: EnginesAnswer, ticks: Ticks): boolean 
 
 /** The packages a save sends: those that are ticked and that a person can change. */
 export function tickedPackages(answer: EnginesAnswer, ticks: Ticks): string[] {
-  return answer.rows.filter((row) => canBeUsed(row) && isTicked(answer, ticks, row)).map((row) => row.package);
+  return answer.rows.filter((row) => canBeTicked(row) && isTicked(answer, ticks, row)).map((row) => row.package);
 }
 
 /** What a restart of this server changes, its engines against those of the newest version. */
@@ -128,10 +132,10 @@ export function connectionCounts({ connections }: EnginesAnswer): ReadonlyMap<st
   return counts;
 }
 
-/** The engines on this server that have a connection and are not in use, with how many. */
+/** The engines on this server that have a connection and are not in use, with how many; none that waits for the restart. */
 export function closedEngines(answer: EnginesAnswer): { readonly name: string; readonly count: number }[] {
   const counts = connectionCounts(answer);
-  const closed = enginesWhere(answer.rows, (row, { inUse }) => canBeUsed(row) && !inUse);
+  const closed = enginesWhere(answer.rows, (row, { inUse }) => canBeUsed(row) && row.state !== "waiting" && !inUse);
   return closed.flatMap(({ id, name }) => {
     const count = counts.get(id);
     return count === undefined ? [] : [{ name, count }];
@@ -200,7 +204,7 @@ export interface HeldTicks {
 }
 
 const ticksOf = (answer: EnginesAnswer, isOn: (row: EngineRow) => boolean): Ticks =>
-  Object.fromEntries(answer.rows.filter(canBeUsed).map((row) => [row.package, isOn(row)]));
+  Object.fromEntries(answer.rows.filter(canBeTicked).map((row) => [row.package, isOn(row)]));
 
 /** Every tick as it is drawn, by package. */
 const shownTicks = (answer: EnginesAnswer, ticks: Ticks) => ticksOf(answer, (row) => isTicked(answer, ticks, row));
@@ -261,7 +265,7 @@ export type EnginesAsk = { readonly inUse: readonly string[] } | { readonly rest
 export function isSavedAs(answer: EnginesAnswer, from: number, ask: EnginesAsk): boolean {
   const { newest, saved, rows, history } = answer;
   if (newest !== from + 1 || saved?.version !== newest) return false;
-  if ("inUse" in ask) return rows.filter(canBeUsed).every((row) => row.saved === ask.inUse.includes(row.package));
+  if ("inUse" in ask) return rows.filter(canBeTicked).every((row) => row.saved === ask.inUse.includes(row.package));
   const [line] = history;
   return line !== undefined && !("unreadable" in line) && line.from === ask.restore;
 }
@@ -273,7 +277,10 @@ export function isSavedAs(answer: EnginesAnswer, from: number, ask: EnginesAsk):
 export function changeOfGoingBack(answer: EnginesAnswer, version: number): EngineChange {
   if (version === 0) {
     const isOn = (row: EngineRow, { inUse }: EngineOfRow) => (isReadable(answer) ? isInSaved(answer, row) : inUse);
-    return { comes: ids(enginesWhere(answer.rows, (row, engine) => canBeUsed(row) && !isOn(row, engine))), goes: [] };
+    return {
+      comes: ids(enginesWhere(answer.rows, (row, engine) => canBeUsed(row) && !row.leaves && !isOn(row, engine))),
+      goes: [],
+    };
   }
   const line = answer.history.find((candidate) => candidate.version === version);
   return line === undefined || "unreadable" in line ? { comes: [], goes: [] } : line.back;

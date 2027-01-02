@@ -318,13 +318,11 @@ describe("the accessor", () => {
 
     expect<unknown>(serverEngine("acmegone")).toEqual({
       kind: "unavailable",
-      id: "acmegone",
-      codes: ["PROVIDER_DIGEST_MISMATCH", "PROVIDER_LOAD_FAILED"],
+      engine: { id: "acmegone", codes: ["PROVIDER_DIGEST_MISMATCH", "PROVIDER_LOAD_FAILED"] },
     });
     expect<unknown>(serverEngine("acmelost")).toEqual({
       kind: "unavailable",
-      id: "acmelost",
-      codes: ["PROVIDER_LOAD_FAILED"],
+      engine: { id: "acmelost", codes: ["PROVIDER_LOAD_FAILED"] },
     });
     expect<unknown>(serverEngine("acmeunnamed")).toEqual({ kind: "refused", refusal: typeIdRefusal("acmeunnamed") });
 
@@ -454,11 +452,48 @@ describe("the accessor", () => {
     installServerCatalog(composed);
     expect(unavailableEngines()).toBe(composed.unavailable);
     expect([...unavailableEngines()]).toEqual([
-      ["acmegone", ["PROVIDER_DIGEST_MISMATCH", "PROVIDER_LOAD_FAILED"]],
-      ["acmelost", ["PROVIDER_LOAD_FAILED"]],
+      ["acmegone", { id: "acmegone", codes: ["PROVIDER_DIGEST_MISMATCH", "PROVIDER_LOAD_FAILED"] }],
+      ["acmelost", { id: "acmelost", codes: ["PROVIDER_LOAD_FAILED"] }],
     ]);
     forgetServerCatalog();
     expect([...unavailableEngines()]).toEqual([]);
+  });
+
+  test("an installed package that is not loaded answers its engine by name and never why, and an engine another package has stays that package's", () => {
+    const served = admittedFor("acme-served", admittedManifest("acmeserved"));
+    const refused: RefusedForCatalog[] = [
+      { name: "@acme/own", version: "1.0.0", engines: ["acmeown"], code: "PROVIDER_LOAD_FAILED" },
+      { name: "acme-shipped", version: "1.0.0", engines: ["acmeshipped"], code: "PROVIDER_LOAD_FAILED" },
+    ];
+    const engine = (id: string, name: string) => ({ id, name, products: [`${name} Cloud`] });
+    const notLoaded = [
+      { name: "@acme/own", engines: [engine("acmeown", "Own")] },
+      {
+        name: "@acme/lost",
+        engines: [engine("acmelost", "Lost"), engine("acmeserved", "S"), engine("acmeshipped", "S")],
+      },
+    ];
+    installServerCatalog(composeServerCatalog([served], refused, STUDIO_GRANT_REGISTER, [], undefined, notLoaded));
+    const away = (id: string, name: string) => [
+      id,
+      { id, name, products: [`${name} Cloud`], codes: ["not-loaded"], why: "not-loaded" },
+    ];
+    expect<unknown>([...unavailableEngines()]).toEqual([
+      ["acmeshipped", { id: "acmeshipped", codes: ["PROVIDER_LOAD_FAILED"] }],
+      away("acmeown", "Own"),
+      away("acmelost", "Lost"),
+    ]);
+    expect(serverEngine("acmeserved").kind).toBe("served");
+    for (const [id, name] of [
+      ["acmeown", "Own"],
+      ["acmelost", "Lost"],
+    ]) {
+      expect(servedEngineRefusal(id)).toMatchObject({
+        code: "PROVIDER_UNAVAILABLE",
+        typeId: id,
+        message: `The provider package for ${name} was not loaded when Studio started. An administrator finds the reason under Admin, Engines.`,
+      });
+    }
   });
 
   test("a package engine record's display name is its declaration's", () => {
@@ -3813,7 +3848,7 @@ describe("the connection fields of a package that is on the server and not loade
       const served = composeServerCatalog([pkg], [], register).engines.get("acmeaway")?.grants.connectionFieldClasses;
 
       expect([...away.engines.keys()]).toEqual([]);
-      expect([...away.unavailable]).toEqual([["acmeaway", ["PROVIDER_LOAD_FAILED"]]]);
+      expect([...away.unavailable]).toEqual([["acmeaway", { id: "acmeaway", codes: ["PROVIDER_LOAD_FAILED"] }]]);
       expect([...away.unloadedFieldClasses] as unknown).toEqual([["acmeaway", served]]);
       expect(away.unloadedFieldClasses.get("acmeaway")?.map((granted) => granted.class)).toEqual(classes as never);
       // No record: the engine is still one the server does not serve.
@@ -3974,7 +4009,7 @@ describe("an engine of an admitted package that is not in use", () => {
     expect([...catalog.engines]).toEqual([]);
     expect([...catalog.notInUse]).toEqual([...loaded.notInUse]);
     expect([...catalog.notInUse.keys()]).toEqual(["acmeone", "acmetwo"]);
-    expect([...catalog.unavailable]).toEqual([["acmegone", ["PROVIDER_LOAD_FAILED"]]]);
+    expect([...catalog.unavailable]).toEqual([["acmegone", { id: "acmegone", codes: ["PROVIDER_LOAD_FAILED"] }]]);
     expect([...catalog.unloadedFieldClasses.keys()]).toEqual(["acmeone", "acmetwo", "acmegone"]);
     expect(catalog.unloadedFieldClasses.get("acmetwo")).toEqual(loaded.unloadedFieldClasses.get("acmetwo"));
   });

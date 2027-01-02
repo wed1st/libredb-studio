@@ -36,7 +36,7 @@ import { storage } from "@/lib/storage";
 import { type EngineRefusal, engineOf, engineRefusal, servedEngine } from "@/lib/catalog/client-catalog";
 import { enginePresentation, UNAVAILABLE_CONNECTION_ICON } from "@/lib/engine-presentation";
 import { useEngineCatalog } from "@/hooks/use-client-catalog";
-import { unavailableSavedQueryNotice } from "@/lib/connection-availability";
+import { refusalVariant, unavailableSavedQueryNotice } from "@/lib/connection-availability";
 import { useToast } from "@/hooks/use-toast";
 
 /**
@@ -273,7 +273,7 @@ export function CommandPalette({
                     runAction(() =>
                       refusal === null
                         ? onLoadSavedQuery(sq.query)
-                        : toast({ ...unavailableSavedQueryNotice(sq, refusal), variant: "destructive" }),
+                        : toast({ ...unavailableSavedQueryNotice(sq, refusal), variant: refusalVariant(refusal) }),
                     )
                   }
                 >

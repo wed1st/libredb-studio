@@ -144,6 +144,45 @@ describe("the install report", () => {
     expect(Array.isArray(readInstallReport(bytes(invocation)))).toBe(false);
   });
 
+  test("an install whose packages stand each alone is written beside the refusals of the ones it left out, and of nothing else", () => {
+    const report = installReport();
+    Object.assign(report, { mode: "install", outcome: "written", each: true });
+    const left = { ...report.packages[0], name: "@libredb/provider-mysql", outcome: "refused" };
+    report.packages.push({ ...left, ungrantedEngines: null, lockDigest: null });
+    const named = { rule: "install-native", subject: "@libredb/provider-mysql@0.1.4", sentence: "it holds an addon" };
+    report.refusals = [named];
+    const read = readInstallReport(bytes(report)) as InstallReport;
+    expect([read.each, read.refusals]).toEqual([true, [named]]);
+    const atOutcome = [refusal("/outcome", "value-not-allowed")];
+    // The same without `each`, a refusal of anything but a package left out, and one left out without a refusal.
+    for (const change of [
+      { each: undefined },
+      { refusals: [named, { ...named, subject: "@libredb/provider-redis@0.1.4" }] },
+      { refusals: [named, { ...named, subject: "/srv/providers/set-a" }] },
+      { refusals: [] },
+      { mode: "trial", outcome: "would-write" },
+    ]) {
+      expect(installRefusals({ ...report, ...change })).toEqual(atOutcome);
+    }
+    for (const each of [false, 1]) {
+      expect(installRefusals({ ...report, each })).toEqual([refusal("/each", "value-not-allowed")]);
+    }
+    // Nothing left out, and a run refused as a whole.
+    const whole = { ...installReport(), mode: "install", each: true };
+    expect(Array.isArray(readInstallReport(bytes({ ...whole, outcome: "written" })))).toBe(false);
+    expect(Array.isArray(readInstallReport(bytes({ ...whole, outcome: "refused", refusals: [named] })))).toBe(false);
+  });
+
+  test("why the catalog may not be the newest is a list of sentences, stated where there is one", () => {
+    const notNewest = ["HTTP 500, so the pack's catalog 1.3.0 judges the set"];
+    const read = readInstallReport(bytes({ ...installReport(), notNewest })) as InstallReport;
+    expect(read.notNewest).toEqual(notNewest);
+    expect(installRefusals({ ...installReport(), notNewest: "HTTP 500" })).toEqual([
+      refusal("/notNewest", "wrong-type"),
+    ]);
+    expect(installRefusals({ ...installReport(), notNewest: [1] })).toEqual([refusal("/notNewest/0", "wrong-type")]);
+  });
+
   test("a bundled package states the version Studio ships, and no other outcome does", () => {
     const value = installReport();
     value.packages.push({

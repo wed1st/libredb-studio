@@ -1,4 +1,5 @@
 /** What Admin, Engines draws and writes, worked out without a store or a server (src/lib/provider-install/engines-view.ts). */
+import type { NotLoaded } from "@/lib/provider-host/not-loaded";
 import { describe, expect, test } from "bun:test";
 import type { EngineChoice } from "@/lib/provider-host/engine-choice";
 import type { ProviderPackageState } from "@/lib/provider-host/package-states";
@@ -9,6 +10,7 @@ import {
   newestContent,
   type ReadVersion,
   readVersion,
+  SAME_START,
   savedChoice,
   wayBack,
 } from "@/lib/provider-install/engines-view";
@@ -47,12 +49,24 @@ const on = (...names: string[]): EngineEntry[] =>
   ["@acme/own", "@x/alone", "@x/other", "@x/pair"].map((name) => ({ package: name, inUse: names.includes(name) }));
 const FACTS = {
   states: SERVER,
+  next: SAME_START,
   served: named(["left", "right", "alone", "other", "own"]),
   unused: named([]),
   choice: null,
+  notLoaded: [],
   connected: new Set<string>(),
   sampled: new Set<string>(),
 };
+
+const away = (name: string, engines: NotLoaded["engines"]): NotLoaded => ({
+  name,
+  version: "1.0.0",
+  engines,
+  kind: "refused",
+  rule: "PROVIDER_DIGEST_MISMATCH",
+  sentence: "Its files changed.",
+  about: {},
+});
 
 describe("engineRows", () => {
   test("one row for each package, by the names of its engines, with what each engine is", () => {
@@ -75,6 +89,8 @@ describe("engineRows", () => {
       saved: null,
       proposed: false,
       samples: false,
+      leaves: false,
+      next: null,
     });
   });
 
@@ -95,13 +111,24 @@ describe("engineRows", () => {
     expect(rows.find((row) => row.package === "@x/pair")?.saved).toBe(false);
   });
 
-  test("an engine of a refused package has its id for a name and is not in use, whoever else serves it", () => {
+  test("an engine of a refused package has its id for a name where its description was not read, and is not in use, whoever else serves it", () => {
     const stranger = pkg("@acme/stranger", ["left"], "refused", "operator");
     const copy = pkg("@x/alone", ["alone"], "refused", "operator");
-    const rows = engineRows({ ...FACTS, states: [PAIR, ALONE, stranger, copy] });
+    const broken = pkg("@x/broken", ["broken"], "refused");
+    const notLoaded = [
+      away("@acme/stranger", [{ id: "left", name: "Left Hand", products: ["lefty"] }]),
+      away("@x/alone", [{ id: "alone", name: "Alone", products: [] }]),
+    ];
+    const rows = engineRows({ ...FACTS, states: [PAIR, ALONE, stranger, copy, broken], notLoaded });
     expect(rows.find((row) => row.package === "@acme/stranger")?.engines).toEqual([
-      { id: "left", name: "left", products: [], inUse: false },
+      { id: "left", name: "Left Hand", products: ["lefty"], inUse: false },
     ]);
+    // An installed one is not loaded, to a person; one Studio ships is refused.
+    expect(rows.find((row) => row.package === "@acme/stranger")?.state).toBe("not-loaded");
+    expect(rows.find((row) => row.package === "@x/broken")).toMatchObject({
+      state: "refused",
+      engines: [{ id: "broken", name: "broken", products: [], inUse: false }],
+    });
     // The operator's package of a bundled name is never served: the bundled one's row stands for the name.
     const alone = rows.filter((row) => row.package === "@x/alone");
     expect(alone.map((row) => [row.origin, row.state])).toEqual([["studio", "admitted"]]);
@@ -253,7 +280,16 @@ describe("engineCopies", () => {
     versions = read(one, two),
     choice: EngineChoice = stored(2, ["other", "alone"]),
     on: readonly ProviderPackageState[] = packages,
-  ) => engineCopies({ replicas, versions, packages: on, own: { name: "b", choice, installFailed: false }, now: NOW });
+  ) =>
+    engineCopies({
+      replicas,
+      versions,
+      packages: on,
+      next: SAME_START,
+      installs: false,
+      own: { name: "b", choice, installFailed: false, isShort: false },
+      now: NOW,
+    });
 
   test("a copy on an earlier choice waits, one on the newest does not, and this process is always there", () => {
     const rows = [
@@ -308,6 +344,8 @@ describe("engineCopies", () => {
       replica("a", failed("install-store-unreadable")),
       replica("c", failed("set-digest")),
       replica("d", failed("install-registry", two.digest)),
+      // It runs the version without one of its packages, whatever kept that one out.
+      replica("e", { ...failed("install-not-fetched", two.digest), runningVersion: 2, runningDigest: two.digest }),
     ];
     expect(copies(rows).map(({ name, version, waits, problem }) => [name, version, waits, problem])).toEqual([
       ["a", null, true, "store"],
@@ -315,16 +353,19 @@ describe("engineCopies", () => {
       ["c", null, true, "choice"],
       // A choice applies also where the packages of its version could not be installed.
       ["d", 2, false, "install"],
+      ["e", 2, false, "packages"],
     ]);
   });
 
   test("says what kept this process from it", () => {
-    const own = (choice: EngineChoice, installFailed = false) =>
+    const own = (choice: EngineChoice, installFailed = false, isShort = false) =>
       engineCopies({
         replicas: [],
         versions: read(one),
         packages,
-        own: { name: "b", choice, installFailed },
+        next: SAME_START,
+        installs: false,
+        own: { name: "b", choice, installFailed, isShort },
         now: NOW,
       });
     expect(own({ source: "store-unreadable", sentence: "", attempts: 1 })).toMatchObject([
@@ -333,7 +374,8 @@ describe("engineCopies", () => {
     expect(own({ source: "choice-unreadable", version: 1, digest: null, refusals: [] })).toMatchObject([
       { problem: "choice", version: null },
     ]);
-    expect(own(stored(1, ["alone"]), true)).toMatchObject([{ problem: "install", waits: false }]);
+    expect(own(stored(1, ["alone"]), true, true)).toMatchObject([{ problem: "install", waits: false }]);
+    expect(own(stored(1, ["alone"]), false, true)).toMatchObject([{ problem: "packages", waits: false }]);
   });
 
   test("nobody waits for a version that cannot be read", () => {
@@ -371,14 +413,25 @@ describe("savedChoice", () => {
     expect(content.choice).toContainEqual({ package: "@x/alone", inUse: false });
   });
 
-  test("leaves a refused package as it is, or as proposed where nobody said", () => {
+  test("writes no entry for a package the next start has no more, ticked or not", () => {
+    const choice = on("@acme/own");
+    const rows = rowsOver(choice).map((row) => ({ ...row, leaves: row.package === "@acme/own" }));
+    const [line] = read(choiceVersion(1, choice));
+    const content = savedChoice(new Set(["@x/alone", "@acme/own"]), rows, line?.content ?? null);
+    expect(content.choice.map((entry) => entry.package)).toEqual(["@x/alone", "@x/other", "@x/pair"]);
+  });
+
+  test("leaves a refused package Studio ships as it is, or as proposed where nobody said", () => {
     const states = [ALONE, { ...OTHER, state: "refused" as const }, { ...OWN, state: "refused" as const }];
     const entry = (choice: EngineEntry[] | null, ticks: string[], name: string) =>
       savedChoice(new Set(ticks), rowsOver(choice, states), null).choice.find((item) => item.package === name)?.inUse;
     expect(entry(on("@x/other"), [], "@x/other")).toBe(true);
     expect(entry(on("@x/alone"), ["@x/other"], "@x/other")).toBe(false);
     expect(entry(null, ["@x/other"], "@x/other")).toBe(false);
-    expect(entry(null, [], "@acme/own")).toBe(true);
+    expect(entry(null, ["@x/alone"], "@x/alone")).toBe(true);
+    // One of the operator's directory has its tick: it comes back with its next good start.
+    expect(entry(null, [], "@acme/own")).toBe(false);
+    expect(entry(null, ["@acme/own"], "@acme/own")).toBe(true);
   });
 });
 

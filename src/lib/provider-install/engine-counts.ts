@@ -23,8 +23,11 @@ export const engineTotal = (rows: readonly EngineRow[]) => enginesWhere(rows, ()
 /** How many of them this process offers. */
 export const enginesInUse = (rows: readonly EngineRow[]) => enginesWhere(rows, (_row, { inUse }) => inUse).length;
 
-/** Whether the package of a row can be used: no tick and no restart brings a refused one. */
-export const canBeUsed = ({ state }: EngineRow) => state !== "refused";
+/** Whether the package of a row can be used: no tick brings one that was refused or not loaded. */
+export const canBeUsed = ({ state }: Pick<EngineRow, "state">) => state !== "refused" && state !== "not-loaded";
+
+/** Whether a person can tick or untick it: what was refused stays as it is, and what leaves has no say any more. */
+export const canBeTicked = ({ state, leaves }: EngineRow) => state !== "refused" && !leaves;
 
 /**
  * The display name of an engine of `rows`, by its id. A refused package has only the id to give, so the name is that of

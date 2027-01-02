@@ -7,6 +7,7 @@ import { act, render, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { flushSync } from "react-dom";
 import { renderHookWithEngineCatalog as renderHook } from "../helpers/engine-catalog";
+import { AWAY, AWAY_SENTENCE, AWAY_TITLE, SOON, SOON_SENTENCE, SOON_TITLE, withAway } from "../helpers/engine-away";
 import { IDLE, IDLE_SENTENCE, IDLE_TITLE, withNotInUse } from "../helpers/engine-not-in-use";
 import { PLANTED_REFUSAL_CODE, plantedClientCatalog } from "../helpers/planted-client-catalog";
 import { PLANTED_CAPABILITY_ENGINES, packageEngineCapabilities } from "../helpers/package-engine-capabilities";
@@ -2182,6 +2183,20 @@ describe("useConnectionManager", () => {
       expect(selected).toBe(false);
       expect(mockToastError).toHaveBeenLastCalledWith(...notice);
       expect(result.current.connections.map((c) => c.id)).toEqual(["idle-1"]);
+    });
+
+    test("a connection whose package is not loaded, or waits, is never activated, and its pick says which", async () => {
+      const list = [AWAY, SOON].map(({ id, name }) => ({ ...makeConnection({ id, name }), type: id }));
+      for (const each of list) storage.saveConnection(each as unknown as DatabaseConnection);
+      mockGlobalFetch({ "/api/db/health": healthy });
+      const { result } = renderHook(() => useConnectionManager(true), { catalog: withAway(planted) });
+      await waitFor(() => expect(result.current.connections).toHaveLength(2));
+      act(() => {
+        for (const each of result.current.connections) expect(result.current.setActiveConnection(each)).toBe(false);
+      });
+      expect(mockToastError).toHaveBeenCalledWith(AWAY_TITLE, { description: `${AWAY.name}: ${AWAY_SENTENCE}` });
+      expect(mockToastSuccess).toHaveBeenCalledWith(SOON_TITLE, { description: `${SOON.name}: ${SOON_SENTENCE}` });
+      expect(result.current.activeConnection).toBeNull();
     });
 
     test("a connection of an engine only refused packages name is listed, never activated, and its pick names the refusal codes and no package", async () => {

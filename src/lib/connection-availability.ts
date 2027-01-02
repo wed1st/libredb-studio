@@ -9,6 +9,7 @@
  * this module only names the record they refuse.
  */
 import { type ClientCatalog, type EngineRefusal, engineRefusal } from "@/lib/catalog/client-catalog";
+import { notLoadedFact } from "@/lib/db/type-id-sentences";
 import type { DatabaseConnection } from "@/lib/types";
 
 /** A notice's title and the line under it, as `useToast` and sonner take them. */
@@ -17,8 +18,12 @@ export interface UnavailableNotice {
   readonly description: string;
 }
 
-/** The title of a notice, and of a page, that refuses a connection or a saved query of an engine not in use. */
-export const ENGINE_NOT_IN_USE_TITLE = "Engine not in use";
+/** The title of a notice, and of a page, that refuses a connection or a saved query of an engine this server knows. */
+const TITLES: Partial<Record<RecordRefusal["reason"], string>> = {
+  "not-in-use": "Engine not in use",
+  "not-loaded": "Provider package not loaded",
+  waits: "Opens after the restart",
+};
 
 /** Why a record is refused, as a notice reads it: the catalog's refusal, or the connection dialog's of a field's value. */
 interface RecordRefusal {
@@ -26,9 +31,25 @@ interface RecordRefusal {
   readonly sentence: string;
 }
 
-/** The title of the notice of `refusal`, `otherwise` unless the engine is on the server and not in use. */
-function noticeTitle(refusal: RecordRefusal, otherwise: string): string {
-  return refusal.reason === "not-in-use" ? ENGINE_NOT_IN_USE_TITLE : otherwise;
+/** The title of the notice, or of the page, of `refusal`: `otherwise` unless its reason has one of its own. */
+export function refusalTitle({ reason }: RecordRefusal, otherwise: string): string {
+  return TITLES[reason] ?? otherwise;
+}
+
+/** The sign of the notice of `refusal`: the plain one for an engine that waits for the restart, since nothing failed. */
+export function refusalVariant({ reason }: RecordRefusal): "default" | "destructive" {
+  return reason === "waits" ? "default" : "destructive";
+}
+
+/** The sentence of `refusal` for an administrator, who is not told to ask one where a button leads to the reason. */
+export function sentenceForAdmin(refusal: EngineRefusal): string {
+  return refusal.reason === "not-loaded" ? notLoadedFact(refusal.name) : refusal.sentence;
+}
+
+/** What leads an administrator from `refusal` to Admin, Engines; null where nothing there helps. */
+export function enginesLabel({ reason }: RecordRefusal): string | null {
+  if (reason === "not-loaded") return "See why";
+  return reason === "waits" ? "Open Engines" : null;
 }
 
 function noticeName(name: unknown, fallback: string): string {
@@ -64,32 +85,38 @@ export function shownConnection(
   return list.find((connection) => connection.id === shownId) ?? defaultConnection(catalog, list, savedId);
 }
 
+/** A connection that cannot be opened, and why. */
+export interface RefusedConnection {
+  readonly connection: DatabaseConnection;
+  readonly refusal: EngineRefusal;
+}
+
 /**
- * The notice a picker raises when it opens on a list in which `savedId` names a connection whose type names no engine
+ * What a picker says when it opens on a list in which `savedId` names a connection whose type names no engine
  * `catalog` serves, so the saved active connection is not replaced in silence; null when `savedId` names no listed
  * connection or one of a served engine.
  */
-export function savedConnectionNotice(
+export function refusedSavedConnection(
   catalog: ClientCatalog,
   list: readonly DatabaseConnection[],
   savedId: string | null,
-): UnavailableNotice | null {
+): RefusedConnection | null {
   const saved = list.find((connection) => connection.id === savedId);
   const refusal = saved === undefined ? null : engineRefusal(catalog, saved.type);
-  return saved === undefined || refusal === null ? null : unavailableConnectionNotice(saved, refusal);
+  return saved === undefined || refusal === null ? null : { connection: saved, refusal };
 }
 
 /**
  * The notice that refuses a pick of a connection whose type names no provider: its name, or "This connection" for a
  * record whose name is missing, empty or not text, and the sentence of `refusal`, under a title of its own for an
- * engine not in use. The editor's connection hook and the pickers outside the editor raise the same notice.
+ * engine this server knows. The editor's connection hook and the pickers outside the editor raise the same notice.
  */
 export function unavailableConnectionNotice(
   connection: { readonly name?: unknown },
   refusal: RecordRefusal,
 ): UnavailableNotice {
   return {
-    title: noticeTitle(refusal, "Connection unavailable"),
+    title: refusalTitle(refusal, "Connection unavailable"),
     description: `${noticeName(connection.name, "This connection")}: ${refusal.sentence}`,
   };
 }
@@ -104,14 +131,14 @@ export function savedQueryRefusalLine(query: { readonly name?: unknown }, senten
 
 /**
  * The notice that refuses a pick of a saved query whose `connectionType` names no provider: `savedQueryRefusalLine`
- * with the sentence of `refusal`, under a title of its own for an engine not in use.
+ * with the sentence of `refusal`, under a title of its own for an engine this server knows.
  */
 export function unavailableSavedQueryNotice(
   query: { readonly name?: unknown },
   refusal: RecordRefusal,
 ): UnavailableNotice {
   return {
-    title: noticeTitle(refusal, "Saved query unavailable"),
+    title: refusalTitle(refusal, "Saved query unavailable"),
     description: savedQueryRefusalLine(query, refusal.sentence),
   };
 }

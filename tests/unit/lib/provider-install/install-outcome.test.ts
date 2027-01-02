@@ -11,6 +11,7 @@ import {
   providerInstallConfig,
   recordProviderInstallConfig,
   logInstallFailure,
+  missingOfFailure,
   providerInstallOutcome,
   recordProviderInstallOutcome,
   refuseInstalledSet,
@@ -78,11 +79,43 @@ describe("the outcome", () => {
   });
 });
 
+const WANTED = [
+  { name: "@libredb/provider-one", version: "1.0.0", engines: [{ id: "one", name: "One", products: [] }] },
+  { name: "@libredb/provider-two", version: "2.0.0", engines: [] },
+];
+
+describe("what a failed install leaves without", () => {
+  test("is each package by its own refusal, and the others by the refusal of no package, with its subject", () => {
+    const own = { rule: "install-withdrawn", subject: "@libredb/provider-two@2.0.0", sentence: "it is withdrawn" };
+    const whole = { rule: "install-output", subject: "/out", sentence: "it exists" };
+    const [one, two] = WANTED;
+    const ofOne = { ...one, rule: "install-output", sentence: "/out: it exists", about: {}, kind: "whole" };
+    const ofTwo = { ...two, rule: "install-withdrawn", sentence: "it is withdrawn", about: {} };
+    expect(missingOfFailure(WANTED, [own, whole])).toEqual([ofOne, ofTwo]);
+    expect(missingOfFailure(WANTED, [own])).toEqual([ofTwo]);
+    expect(missingOfFailure(WANTED, [{ ...whole, subject: null, sentence: "late" }])[0]?.sentence).toBe("late");
+  });
+
+  test("blames no package for what is wrong with the catalog, and names the permissions file where that is the cause", () => {
+    const kinds = (rule: string, subject: string) =>
+      missingOfFailure(WANTED, [{ rule, subject, sentence: "no" }]).map(({ kind }) => kind);
+    expect(kinds("install-registry-signature", "@libredb/provider-catalog@1.3.1")).toEqual(["whole", "whole"]);
+    expect(kinds("install-grants", "/etc/grants.json")).toEqual(["permissions-file", "permissions-file"]);
+    expect(kinds("install-registry-signature", "@libredb/provider-one@1.0.0")).toEqual([undefined]);
+  });
+});
+
 describe("an installed set whose lock admission refuses as a whole", () => {
   test("is recorded and logged as install-directory-refused, the bundled packages served alone", () => {
     recordProviderInstallOutcome({
       bootedAt: "2026-12-15T00:00:00.000Z",
-      served: { version: 4, digest: DIGEST, directory: "/install/set-a" },
+      served: {
+        version: 4,
+        digest: DIGEST,
+        directory: "/install/set-a",
+        packages: WANTED,
+        missing: { packages: [], problem: null },
+      },
       applied: { version: 4, digest: DIGEST },
       failure: null,
     });
@@ -90,6 +123,13 @@ describe("an installed set whose lock admission refuses as a whole", () => {
     const failure = {
       failedDigest: DIGEST,
       refusals: [{ rule: "install-directory-refused", sentence: "/install/set-a: the lock is not JSON" }],
+      missing: WANTED.map((pkg) => ({
+        ...pkg,
+        rule: "install-directory-refused",
+        sentence: "/install/set-a: the lock is not JSON",
+        about: {},
+        kind: "whole" as const,
+      })),
     };
     expect(providerInstallOutcome()).toEqual({
       bootedAt: "2026-12-15T00:00:00.000Z",
@@ -116,7 +156,13 @@ describe("an installed set whose lock admission refuses as a whole", () => {
     expect(refuseInstalledSet("/operator", "bad")).toBe(false);
     recordProviderInstallOutcome({
       bootedAt: "2026-12-15T00:00:00.000Z",
-      served: { version: 1, digest: DIGEST, directory: "/install/set-a" },
+      served: {
+        version: 1,
+        digest: DIGEST,
+        directory: "/install/set-a",
+        packages: WANTED,
+        missing: { packages: [], problem: null },
+      },
       applied: { version: 1, digest: DIGEST },
       failure: null,
     });

@@ -39,6 +39,7 @@ const PACKAGES = {
     failure: null,
     desiredIsEmpty: false,
     bundledInSet: [],
+    notLoaded: [],
   },
 };
 

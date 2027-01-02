@@ -44,6 +44,7 @@ const SERVING: StoreStatus = {
   failure: null,
   desiredIsEmpty: false,
   bundledInSet: [],
+  notLoaded: [],
 };
 
 function posts() {

@@ -47,7 +47,7 @@ export function enginesText(id: string): string {
 }
 
 /** The engine id a name of this scope stands for here. */
-const engineOf = (name: string): string => name.slice("@libredb/provider-".length);
+export const engineOf = (name: string): string => name.slice("@libredb/provider-".length);
 
 /** The kept row of `name` at `version`. */
 export function keptRow(name: string, version: string, fields: Partial<KeptPackage> = {}): KeptPackage {

@@ -36,6 +36,12 @@ export function providerInstallSetting(): ProviderInstallSetting {
   return { invalid: raw as string };
 }
 
+/** Whether each start installs the packages of the newest version from the server store. */
+export function installsFromStore(): boolean {
+  const setting = providerInstallSetting();
+  return "mode" in setting && setting.mode === "store";
+}
+
 /** The raw values of the variables store mode reads, each undefined when unset. */
 export interface ProviderInstallVariables {
   readonly directory: string | undefined;

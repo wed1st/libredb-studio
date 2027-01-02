@@ -80,9 +80,10 @@ import { mockGlobalFetch, restoreGlobalFetch } from "../../helpers/mock-fetch";
 import { SYNTHETIC_ENTITY_CAPABILITIES } from "../../fixtures/maintenance-entity-operations";
 import { CONFIRMATION_REFUSED_TITLE, confirmationRefusal, raisedOn } from "@/lib/confirmation-connection";
 import { renderWithEngineCatalog as render } from "../../helpers/engine-catalog";
+import { AWAY, AWAY_FACT, AWAY_TITLE, SOON, SOON_SENTENCE, SOON_TITLE, withAway } from "../../helpers/engine-away";
 import { IDLE, IDLE_SENTENCE, IDLE_TITLE, withNotInUse } from "../../helpers/engine-not-in-use";
 import { ABSENT_TYPE_SENTENCE, MALFORMED_TYPE_SENTENCE, unknownTypeSentence } from "@/lib/db/type-id-sentences";
-import { mockToastError } from "../../helpers/mock-sonner";
+import { mockToastError, mockToastSuccess } from "../../helpers/mock-sonner";
 import { randomUUID } from "node:crypto";
 import type { ClientCatalog } from "@/lib/catalog/client-catalog";
 import { unavailableTypeSentence } from "@/lib/db/type-id-sentences";
@@ -126,6 +127,7 @@ beforeEach(() => {
   declaredCapabilities = {};
   monitoredData = null;
   mockToastError.mockClear();
+  mockToastSuccess.mockClear();
 });
 
 afterEach(() => {
@@ -531,4 +533,40 @@ test("a connection of an engine not in use is marked and refused by name, and on
   rerender(<OperationsTab />);
   expect(getByText(IDLE_TITLE)).toBeTruthy();
   expect(getByText(IDLE_SENTENCE)).toBeTruthy();
+});
+
+describe("the tab and a connection whose installed package is not loaded", () => {
+  const catalog = withAway(publishedPlantedClientCatalog([], []).client);
+  const away = { ...P, id: "a", name: "Events", type: AWAY.id } as unknown as DatabaseConnection;
+  const soon = { ...P, id: "s", name: "Topics", type: SOON.id } as unknown as DatabaseConnection;
+
+  test("a pick is refused with a button to Admin, Engines and the selection stays", () => {
+    const { openConnections, getByRole, connectionTrigger } = renderTab([P, away, soon], null, catalog);
+    for (const name of [/^Events/, /^Topics/]) {
+      openConnections();
+      fireEvent.keyDown(getByRole("option", { name }), { key: "Enter" });
+    }
+    expect(mockToastError.mock.calls as unknown[][]).toEqual([
+      [AWAY_TITLE, expect.objectContaining({ description: `Events: ${AWAY_FACT}` })],
+    ]);
+    // Nothing failed about the one that waits, so its notice has the plain sign.
+    expect(mockToastSuccess.mock.calls as unknown[][]).toEqual([
+      [SOON_TITLE, expect.objectContaining({ description: `Topics: ${SOON_SENTENCE}` })],
+    ]);
+    expect(connectionTrigger().textContent).toContain("Orders");
+  });
+
+  test("the one that stays shown has the title, the sentence and the button in place of its panels", () => {
+    const view = renderTab([P], "p", catalog);
+    for (const [type, title, sentence, label] of [
+      [AWAY.id, AWAY_TITLE, AWAY_FACT, "See why"],
+      [SOON.id, SOON_TITLE, SOON_SENTENCE, "Open Engines"],
+    ]) {
+      listedConnections = [{ ...P, type } as unknown as DatabaseConnection];
+      view.rerender(<OperationsTab />);
+      expect(view.getByRole("heading", { name: title })).toBeTruthy();
+      expect(view.getByText(sentence)).toBeTruthy();
+      expect(view.getByRole("link", { name: label }).getAttribute("href")).toBe("/admin/providers");
+    }
+  });
 });

@@ -669,6 +669,8 @@ const PACKAGE_IMPORT_FAILURE =
  * provider's text, is one a crossing already scrubbed, or is one no connection's credential can be in.
  */
 const NOT_PROVIDER_TEXT: Readonly<Record<string, string>> = {
+  [`${providerHost("boot.ts")}: logMissing: logger.error(undefined)`]:
+    "no error is handed over; the line's facts are the installer's and boot's own rule and sentence for a package that is not loaded",
   [`${providerHost("package-functions.ts")}: logFailure: logger.error(named)`]:
     "Studio's own names of a package function's failure, its request reader's among them: its engine, its slot and Studio's word for how it failed",
   [`${agent("model-tuning", "index.ts")}: readOperatorDocument: error.message`]: "an operator document's parse error",

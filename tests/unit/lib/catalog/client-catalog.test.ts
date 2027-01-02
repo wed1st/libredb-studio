@@ -8,6 +8,7 @@
  */
 import "../../../setup-dom";
 
+import { AWAY, AWAY_SENTENCE, SOON, SOON_SENTENCE, withAway } from "../../../helpers/engine-away";
 import { afterEach, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { renderHook } from "@testing-library/react";
@@ -110,6 +111,18 @@ describe("client catalog store", () => {
     if (refused === undefined) throw new Error("the planted catalog refused no package");
     expect(refusal?.sentence).not.toContain(refused.name);
     expect(refusal?.sentence).not.toContain(refused.version);
+  });
+
+  test("an engine of an installed package that is not loaded, or waits, is refused by its name with a word of its own", () => {
+    const catalog = withAway(plantedClientCatalog(["acmestoreone"]).client);
+    for (const [engine, sentence, word] of [
+      [AWAY, AWAY_SENTENCE, "Not loaded"],
+      [SOON, SOON_SENTENCE, "After restart"],
+    ] as const) {
+      const { id, name, codes, why } = engine;
+      expect(engineRefusal(catalog, id)).toStrictEqual({ reason: why, typeId: id, name, codes, sentence, word });
+      expect(() => servedEngine(catalog, id)).toThrow(new ProviderUnavailableError(sentence, id, codes));
+    }
   });
 
   test("servedEngine answers a served engine and refuses every other value with engineRefusal's sentence as the error that names it", () => {

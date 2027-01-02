@@ -23,7 +23,7 @@ import { logger } from "@/lib/logger";
 import { startManagedListRefresh } from "@/lib/connection-refresh";
 import { type ClientCatalog, type EngineRefusal, engineRefusal } from "@/lib/catalog/client-catalog";
 import { useEngineCatalog } from "@/hooks/use-client-catalog";
-import { unavailableConnectionNotice } from "@/lib/connection-availability";
+import { refusalVariant, unavailableConnectionNotice } from "@/lib/connection-availability";
 import { readOwner } from "@/lib/connection-read-target";
 import {
   connectionAllowed,
@@ -561,7 +561,7 @@ export function useConnectionManager(storageReady = false) {
    */
   const refuseUnavailable = useCallback(
     (connection: DatabaseConnection, refusal: EngineRefusal) => {
-      toast({ ...unavailableConnectionNotice(connection, refusal), variant: "destructive" });
+      toast({ ...unavailableConnectionNotice(connection, refusal), variant: refusalVariant(refusal) });
     },
     [toast],
   );

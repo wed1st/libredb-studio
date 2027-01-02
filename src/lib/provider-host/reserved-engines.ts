@@ -20,6 +20,11 @@ export function reservedFor(engine: string): readonly string[] {
   return PACKAGES.filter(([, engines]) => engines.includes(engine)).map(([name]) => name);
 }
 
+/** The engines of the package `name` by its whole npm name, or none for a package not published by then. */
+export function publishedEngines(name: string): readonly string[] {
+  return PACKAGES.find(([listed]) => listed === name)?.[1] ?? [];
+}
+
 /** A reserved engine id a package serves without the operator's line, and the packages it is reserved for. */
 export interface ReservedEngine {
   readonly engine: string;

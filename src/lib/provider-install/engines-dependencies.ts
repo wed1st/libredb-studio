@@ -6,12 +6,13 @@
 import { authSecretOrigins } from "@/lib/auth-bootstrap";
 import { notInUseEngines, servedEngines } from "@/lib/db/server-catalog";
 import { engineChoice } from "@/lib/provider-host/engine-choice";
+import { notLoadedPackages } from "@/lib/provider-host/not-loaded";
 import { seededSamples } from "@/lib/seed/samples";
 import { seedEngines } from "@/lib/seed/seed-engines";
 import { getStorageProvider } from "@/lib/storage/factory";
 import type { EnginesDependencies } from "./engines-screen";
 import { providerInstallOutcome } from "./install-outcome";
-import { dataPersistenceSetting } from "./install-mode";
+import { dataPersistenceSetting, installsFromStore } from "./install-mode";
 import { generatedSecrets } from "./restart-sentences";
 import { SCREEN_DEPENDENCIES } from "./screen-dependencies";
 
@@ -25,7 +26,9 @@ export const ENGINES_DEPENDENCIES: EnginesDependencies = {
   store: getStorageProvider,
   choice: () => recorded(engineChoice(), "which are in use"),
   packageStates: SCREEN_DEPENDENCIES.packageStates,
+  installsFromStore,
   installFailed: () => (providerInstallOutcome()?.failure ?? null) !== null,
+  notLoaded: notLoadedPackages,
   served: () =>
     new Map(
       [...servedEngines()].map(([id, { client, relatives }]) => [

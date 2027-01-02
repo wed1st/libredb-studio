@@ -30,6 +30,12 @@ const { resetGovernanceState } = await import("@/lib/governance/state");
 const { resetGovernanceKeyring } = await import("@/lib/governance/keyring");
 const { logger } = await import("@/lib/logger");
 
+const { recordEngineChoice, forgetEngineChoice } = await import("@/lib/provider-host/engine-choice");
+const { recordNotLoaded, forgetNotLoaded } = await import("@/lib/provider-host/not-loaded");
+const { recordProviderInstallOutcome, forgetProviderInstallOutcome } =
+  await import("@/lib/provider-install/install-outcome");
+
+type NotLoaded = import("@/lib/provider-host/not-loaded").NotLoaded;
 type ReadinessBody = import("@/app/api/ready/route").ReadinessBody;
 
 const MANIFEST = JSON.parse(
@@ -84,6 +90,9 @@ afterEach(async () => {
   await stopGovernance();
   resetGovernanceState();
   resetGovernanceKeyring();
+  forgetEngineChoice();
+  forgetNotLoaded();
+  forgetProviderInstallOutcome();
   for (const [name, value] of Object.entries(saved)) setEnv(name, value);
   for (const spy of spies) spy.mockRestore();
 });
@@ -263,6 +272,66 @@ describe("GET /api/ready", () => {
     // Nothing is loaded and no pool is made without governance.
     expect(connections).toBe(0);
     expect(FakePool.made).toEqual([]);
+  });
+
+  describe("with an installed provider package that is not loaded", () => {
+    const MISSING: NotLoaded = {
+      name: "@libredb/provider-acme",
+      version: "1.0.0",
+      engines: [{ id: "acmeaway", name: "Acme Away", products: [] }],
+      kind: "kept-damaged",
+      rule: "install-kept-damaged",
+      sentence: "the kept archive is not the one the set pins",
+      about: {},
+    };
+    const DEGRADED = { status: "degraded", contract: { supported: [1], active: null } };
+    const READY = { status: "ready", contract: { supported: [1], active: null } };
+    const choice = (types: string[], missing?: string[]) =>
+      recordEngineChoice({ source: "variable", types, unknown: [], ...(missing === undefined ? {} : { missing }) });
+
+    test("governance off answers 200 degraded and says no more, where somebody wants it", async () => {
+      delete process.env.GOVERNANCE_SOURCE;
+      recordNotLoaded([MISSING], null);
+      // Before a choice is recorded every engine is in use.
+      expect(await ready()).toEqual({ status: 200, body: DEGRADED as ReadinessBody, cacheControl: "no-store" });
+      choice([], [MISSING.name]);
+      expect((await ready()).body).toEqual(DEGRADED as ReadinessBody);
+      expect(READINESS_SCHEMA.safeParse(DEGRADED).success).toBe(true);
+    });
+
+    test("a package none of whose engines is in use leaves it ready", async () => {
+      delete process.env.GOVERNANCE_SOURCE;
+      recordNotLoaded([MISSING], null);
+      choice(["acmehere"]);
+      expect((await ready()).body).toEqual(READY as ReadinessBody);
+    });
+
+    test("the file that names what was left out cannot be read, or the whole set failed: degraded", async () => {
+      delete process.env.GOVERNANCE_SOURCE;
+      choice(["acmehere"]);
+      recordNotLoaded([], "providers.missing.json is not JSON");
+      expect((await ready()).body).toEqual(DEGRADED as ReadinessBody);
+
+      recordNotLoaded([], null);
+      expect((await ready()).body).toEqual(READY as ReadinessBody);
+      recordProviderInstallOutcome({
+        bootedAt: "2027-01-02T00:00:00.000Z",
+        served: null,
+        applied: null,
+        failure: {
+          failedDigest: null,
+          refusals: [{ rule: "install-timeout", sentence: "it took too long" }],
+          missing: [],
+        },
+      });
+      expect((await ready()).body).toEqual(DEGRADED as ReadinessBody);
+    });
+
+    test("under governance the status stays the snapshot's", async () => {
+      await requestGovernanceLoad();
+      recordNotLoaded([MISSING], null);
+      expect((await ready()).body).toEqual({ status: "ok", contract: { supported: [1], active: 1 } });
+    });
   });
 
   test("every body the route answers validates against the manifest's readiness schema", async () => {

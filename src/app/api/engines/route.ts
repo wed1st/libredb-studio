@@ -17,11 +17,13 @@ export const dynamic = "force-dynamic";
  * its object model) and the grants the browser reads, each Studio's grant from the record, its declared SQL text but
  * its redaction where a register row reviewed the grammar it declares, and the agent rail's words of an engine granted
  * a statement language declared as data, composed by the server; then every id only refused packages name, with the
- * codes they were refused with. It never holds a package's name, version, digest or code, a register row, a claim
+ * codes they were refused with, and every engine of an installed package that is not loaded or opens at the next start,
+ * with its name and its products and no reason. It never holds a package's name, version, digest or code, a register row, a claim
  * request, a redaction, a grammar or SQL text no register row reviews, a language's MCP or request-form text, or any
  * agent text of a language but those words.
  *
- * The body is the same for every session and every request of the process, since boot composes the catalog once, so a
+ * The body is the same for every session, and for every request of the process until an engine begins to wait for the
+ * restart or no longer does (src/lib/provider-host/waiting-engines.ts), which no request reads the store for, so a
  * browser's private cache shared by two accounts holds nothing a sign-in does not show either. It is the catalog's
  * canonical text, with a strong entity tag over it (`ETag`) and `Cache-Control: private, no-cache`: a browser keeps it
  * and revalidates on each read, and a request whose `If-None-Match` matches the tag is answered 304 with no body

@@ -107,14 +107,14 @@ function enginesNotInUse(notInUse: Iterable<UnusedEngine>): readonly EngineNotIn
  * and its grants the browser reads, its SQL text where a register row reviewed its grammar, its agent rail words, its
  * declared relatives and presentation by reference, and whether the dialect its register row grants declares a catalog
  * capture and a reading of its columns' values (`grantedDialect`), whether its package offers the object tree, and what a
- * question to the agent can be limited to, then each unavailable id with its codes, and then the engines not in use,
+ * question to the agent can be limited to, then each unavailable engine as the server's catalog holds it, and then the engines not in use,
  * the member left out where there is none, so a server using every engine answers the two lists alone.
  * `agentRailOf` answers a record's agent rail words, each caller's `agentRailOf` of src/lib/agent/posture.ts over its
  * registry of client facets. Pure.
  */
 export function clientCatalogOf(
   engines: ReadonlyMap<string, EngineRecord>,
-  unavailable: ReadonlyMap<string, readonly string[]>,
+  unavailable: ReadonlyMap<string, UnavailableEngine>,
   agentRailOf: (record: EngineRecord) => ClientAgentRail | null,
   notInUse: Iterable<UnusedEngine> = [],
 ): ClientCatalog {
@@ -137,7 +137,7 @@ export function clientCatalogOf(
         }),
       ),
     ),
-    unavailable: Object.freeze([...unavailable].map(([id, codes]): UnavailableEngine => Object.freeze({ id, codes }))),
+    unavailable: Object.freeze([...unavailable.values()]),
     ...(unused.length > 0 && { notInUse: unused }),
   });
 }

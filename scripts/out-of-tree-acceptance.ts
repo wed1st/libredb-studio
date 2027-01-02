@@ -214,7 +214,7 @@ const USAGE = "Usage: heavy bun scripts/out-of-tree-acceptance.ts [--standalone 
  * as), what the MCP leg sends and reads (the protocol version and accepted types, the tools it calls, the SDK's
  * unknown-tool code and the audit lines), and what the browser driver looks for on the page (`browser`, each name by
  * the component that renders it). The predicates beside it (`refusalLines`,
- * `unavailableProblems`, `notOfferedProblems`, `rowsProblems`, `unconfirmedProblems`, `saveProblems`,
+ * `unavailableProblems`, `notLoadedProblems`, `notOfferedProblems`, `rowsProblems`, `unconfirmedProblems`, `saveProblems`,
  * `textBoundProblems`, `gateLineProblems`, `planRunProblems`, `notReviewedProblems`, `agentRunLineProblems`,
  * `toolListProblems`, `listedConnectionProblems`, `toolRefusalProblems`, `unknownToolProblems`, `mcpAuditProblems`)
  * read the answers and the server's output.
@@ -229,6 +229,7 @@ export const STUDIO = Object.freeze({
   payloadCommitFile: ".next/SOURCE_COMMIT",
   providersDirVariable: "LIBREDB_PROVIDERS_DIR",
   digestMismatch: "PROVIDER_DIGEST_MISMATCH",
+  notLoaded: "not-loaded",
   unavailable: "PROVIDER_UNAVAILABLE",
   notOffered: "FACET_NOT_OFFERED",
   sessionCookie: SESSION_COOKIE,
@@ -240,6 +241,7 @@ export const STUDIO = Object.freeze({
     signIn: "/api/auth/login",
     save: "/api/db/test-connection",
     query: "/api/db/query",
+    engines: "/api/engines",
     agentRuns: "/api/agent/runs",
     mcpToken: "/api/mcp/token",
     mcp: "/api/mcp",
@@ -1200,18 +1202,26 @@ export function saveProblems(answer: Answer): string[] {
 }
 
 /**
- * The problems with an answer for a refused package: a status of 400 or more, the code PROVIDER_UNAVAILABLE exactly
- * (a substring test would take IDENTITY_PROVIDER_UNAVAILABLE), and a body naming `refusalCode`.
+ * The problems with an answer for a refused package: a status of 400 or more, and the code PROVIDER_UNAVAILABLE exactly
+ * (a substring test would take IDENTITY_PROVIDER_UNAVAILABLE). Why it was refused is in the log alone.
  */
-export function unavailableProblems(answer: Answer, refusalCode: string): string[] {
+export function unavailableProblems(answer: Answer): string[] {
   const body = JSON.stringify(answer.body).slice(0, 500);
   const problems: string[] = [];
   if (answer.status < 400) problems.push(`answered ${answer.status}, not an error status`);
   if (answer.body.code !== STUDIO.unavailable) {
     problems.push(`answered code ${JSON.stringify(answer.body.code)}, not ${STUDIO.unavailable}`);
   }
-  if (!JSON.stringify(answer.body).includes(refusalCode)) problems.push(`answered a body naming no ${refusalCode}`);
   return problems.length === 0 ? [] : [...problems, `body: ${body}`];
+}
+
+/** The problems with the engine list of a boot that refused the package of `engine`: it names it as not loaded. */
+export function notLoadedProblems(answer: Answer, engine: string): string[] {
+  const listed = Array.isArray(answer.body.unavailable) ? answer.body.unavailable.filter(isRecord) : [];
+  const entry = listed.find(({ id }) => id === engine);
+  return answer.status === 200 && entry?.why === STUDIO.notLoaded
+    ? []
+    : [`answered ${answer.status} and for ${engine} ${JSON.stringify(entry ?? null)}, not ${STUDIO.notLoaded}`];
 }
 
 /**
@@ -3093,10 +3103,12 @@ async function refuseTampered(ctx: Context): Promise<string> {
     const cookie = await signIn(server, ctx.credentials.adminPassword);
     const connection = connectionOf(ctx);
     const save = await postJson(server, STUDIO.routes.save, { connection }, cookie);
-    assertNone(unavailableProblems(save, STUDIO.digestMismatch).map((problem) => `the save ${problem}`));
+    assertNone(unavailableProblems(save).map((problem) => `the save ${problem}`));
+    const engines = await getJson(server, STUDIO.routes.engines, cookie);
+    assertNone(notLoadedProblems(engines, String(connection.type)).map((problem) => `the engine list ${problem}`));
     const statement = (fixture.acceptance.statements[0] as Expectation).statement;
     const query = await postJson(server, STUDIO.routes.query, { connection, sql: statement }, cookie);
-    assertNone(unavailableProblems(query, STUDIO.digestMismatch).map((problem) => `the statement ${problem}`));
+    assertNone(unavailableProblems(query).map((problem) => `the statement ${problem}`));
     return `booted and logged "${(lines[0] as string).trim()}"; the save answered ${save.status} ${JSON.stringify(save.body)} and the statement ${query.status} ${JSON.stringify(query.body)}`;
   });
 }

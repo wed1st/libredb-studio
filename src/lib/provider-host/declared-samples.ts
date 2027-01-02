@@ -43,5 +43,6 @@ export function bundledPackageSamples(): PackageSamples {
     const sample = declaredSampleOf(engine);
     if (sample !== null) declared.push(sample);
   }
-  return Object.freeze({ declared: Object.freeze(declared), refused: unavailableEngines() });
+  const refused = new Map([...unavailableEngines()].map(([id, { codes }]) => [id, codes]));
+  return Object.freeze({ declared: Object.freeze(declared), refused });
 }

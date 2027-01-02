@@ -75,12 +75,14 @@ import { ConnectionTypeLabel } from "@/components/connection-type-label";
 import { engineRefusal, servedEngine } from "@/lib/catalog/client-catalog";
 import { useEngineCatalog } from "@/hooks/use-client-catalog";
 import {
-  savedConnectionNotice,
+  type RefusedConnection,
+  refusedSavedConnection,
   shownConnection,
-  ENGINE_NOT_IN_USE_TITLE,
-  unavailableConnectionNotice,
-  type UnavailableNotice,
+  refusalTitle,
+  sentenceForAdmin,
 } from "@/lib/connection-availability";
+import { EnginesLink } from "@/components/engines-link";
+import { useRefusedPick } from "@/hooks/use-refused-pick";
 import { useToast } from "@/hooks/use-toast";
 import {
   CONFIRMATION_REFUSED_TITLE,
@@ -335,9 +337,9 @@ export function OperationsTab() {
     monitoringOffer !== null && Object.values(monitoringOffer).every((state) => state === "not-offered");
   // The saved active connection, when the first list names no provider for its type, is not replaced in silence: the
   // notice is decided once, on the first list, and raised by the effect below (FND-1).
-  const [savedNotice, setSavedNotice] = useState<UnavailableNotice | null | undefined>(undefined);
-  if (savedNotice === undefined && connections.length > 0)
-    setSavedNotice(savedConnectionNotice(engineCatalog, connections, savedId));
+  const [savedRefused, setSavedRefused] = useState<RefusedConnection | null | undefined>(undefined);
+  if (savedRefused === undefined && connections.length > 0)
+    setSavedRefused(refusedSavedConnection(engineCatalog, connections, savedId));
   const [operationLog, setOperationLog] = useState<OperationLogEntry[]>([]);
   // Each pending confirmation below records the connection shown when it opened (`raisedOn`), and its confirm handler
   // sends nothing when the tab shows another one by then: a held connection that leaves the list is replaced during
@@ -576,11 +578,13 @@ export function OperationsTab() {
   const rowsSayReadOnly = readOnly && !anyMaintenance && declaredTableActions.length > 0;
 
   const { toast } = useToast();
+  // Only an administrator reaches this page.
+  const refusePick = useRefusedPick(true);
 
   // The id makes a second run of this effect, as React's development mode does, replace the notice instead of adding one.
   useEffect(() => {
-    if (savedNotice) toast({ ...savedNotice, variant: "destructive", id: "saved-connection-unavailable" });
-  }, [savedNotice, toast]);
+    if (savedRefused) refusePick(savedRefused.connection, savedRefused.refusal, "saved-connection-unavailable");
+  }, [savedRefused, refusePick]);
 
   // The connection a confirmation opened now is raised on. The confirmation controls are drawn only with the sections,
   // so a connection is shown whenever one opens; the type still allows none, and `confirmationRefusal` answers that.
@@ -595,7 +599,7 @@ export function OperationsTab() {
     // nothing, with the notice the editor raises for the same pick (FND-1).
     const refusal = conn === undefined ? null : engineRefusal(engineCatalog, conn.type);
     if (conn !== undefined && refusal !== null) {
-      toast({ ...unavailableConnectionNotice(conn, refusal), variant: "destructive" });
+      refusePick(conn, refusal);
       return;
     }
     if (conn) setShownId(conn.id);
@@ -877,9 +881,10 @@ export function OperationsTab() {
         <div className="flex flex-col items-center justify-center p-12 text-center">
           <Database className="h-12 w-12 text-fg-faint mb-4" />
           <h3 className="text-lg font-semibold text-fg-secondary mb-2">
-            {selectedRefusal.reason === "not-in-use" ? ENGINE_NOT_IN_USE_TITLE : "Connection Unavailable"}
+            {refusalTitle(selectedRefusal, "Connection Unavailable")}
           </h3>
-          <p className="text-fg-muted text-sm">{selectedRefusal.sentence}</p>
+          <p className="text-fg-muted text-sm mb-4">{sentenceForAdmin(selectedRefusal)}</p>
+          <EnginesLink refusal={selectedRefusal} />
         </div>
       </div>
     );

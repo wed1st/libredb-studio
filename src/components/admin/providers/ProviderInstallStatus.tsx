@@ -1,7 +1,7 @@
 "use client";
 
 import { Button } from "@/components/ui/button";
-import type { BundledInSet, InstallStatus } from "@/lib/provider-install/screen";
+import type { BundledInSet, InstallStatus, NotLoadedStatus } from "@/lib/provider-install/screen";
 import { INSTALL_UNAVAILABLE_SENTENCES } from "@/lib/provider-install/screen-sentences";
 import { ShortHash, Time } from "./screen-parts";
 
@@ -43,11 +43,33 @@ function ShippedNotice({ packages }: { packages: readonly BundledInSet[] }) {
   );
 }
 
+/** The installed packages this replica did not load, each with why and what helps. */
+function NotLoadedNotice({ packages }: { packages: readonly NotLoadedStatus[] }) {
+  const count = packages.length;
+  return (
+    <div
+      role="alert"
+      className="space-y-2 rounded-lg border border-danger-tint/20 bg-danger-tint/10 p-3 text-sm text-danger"
+    >
+      <p>{`${count} provider ${count === 1 ? "package was" : "packages were"} not loaded when Studio started.`}</p>
+      <ul className="space-y-2">
+        {packages.map(({ name, version, why, helps }) => (
+          <li key={name} className="break-words">
+            <p>{`${name} ${version}: ${why}`}</p>
+            <p>{helps}</p>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
 /**
  * The provider install screen's state (the `install` member of GET /api/admin/providers): in off mode the reason the
  * screen is read-only; in store mode the desired set, the set this replica serves and, when its boot could not install
  * the desired set, that failure with each rule and sentence and the revert to the newest version below the failed one (`revertTarget`).
- * Below them it names each package of the desired set that Studio ships (`ShippedNotice`).
+ * Where others serve, the packages that were not loaded are named with why and what helps (`NotLoadedNotice`). Below them
+ * it names each package of the desired set that Studio ships (`ShippedNotice`).
  */
 export function ProviderInstallStatus({
   install,
@@ -63,17 +85,23 @@ export function ProviderInstallStatus({
 }) {
   if (install.mode === "off") {
     return (
-      <p data-testid="provider-install-unavailable" className="text-sm text-fg-muted">
-        {INSTALL_UNAVAILABLE_SENTENCES[install.unavailable]}
-      </p>
+      <div className="space-y-3">
+        <p data-testid="provider-install-unavailable" className="text-sm text-fg-muted">
+          {INSTALL_UNAVAILABLE_SENTENCES[install.unavailable]}
+        </p>
+        {install.notLoaded.length > 0 && <NotLoadedNotice packages={install.notLoaded} />}
+      </div>
     );
   }
-  const { desired, unreadable, served, failure, desiredIsEmpty, bundledInSet } = install;
+  const { desired, unreadable, served, failure, desiredIsEmpty, bundledInSet, notLoaded } = install;
   if (unreadable !== undefined) {
     return (
-      <p className="text-sm text-danger">
-        {`Version ${unreadable} cannot be read: a newer Studio wrote it, or it was changed by hand. Nothing can be installed over it. Go back to an earlier version under Engines above; while LIBREDB_ENABLED_PROVIDERS is set, remove it first.`}
-      </p>
+      <div className="space-y-3">
+        <p className="text-sm text-danger">
+          {`Version ${unreadable} cannot be read: a newer Studio wrote it, or it was changed by hand. Nothing can be installed over it. Go back to an earlier version under Engines above; while LIBREDB_ENABLED_PROVIDERS is set, remove it first.`}
+        </p>
+        {failure === null && notLoaded.length > 0 && <NotLoadedNotice packages={notLoaded} />}
+      </div>
     );
   }
   if (desired === null) {
@@ -107,6 +135,11 @@ export function ProviderInstallStatus({
             This replica could not install the desired set at boot and serves the bundled packages alone. No boot
             retries: restart after fixing the cause, or revert.
           </p>
+          {notLoaded.length > 0 && (
+            <p className="break-words">
+              {`Not loaded: ${notLoaded.map(({ name, version }) => `${name} ${version}`).join(", ")}.`}
+            </p>
+          )}
           <p>
             {failure.failedDigest === null ? (
               "The server store could not be read at boot."
@@ -139,6 +172,7 @@ export function ProviderInstallStatus({
           )}
         </div>
       )}
+      {failure === null && notLoaded.length > 0 && <NotLoadedNotice packages={notLoaded} />}
       {bundledInSet.length > 0 && <ShippedNotice packages={bundledInSet} />}
     </div>
   );

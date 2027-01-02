@@ -23,6 +23,8 @@ import { logger } from "@/lib/logger";
 import { admitProvidersAtBoot } from "@/lib/provider-host/boot";
 import { forgetProviderPackageStates, providerPackageStates } from "@/lib/provider-host/package-states";
 import { forgetProvidersDirectory } from "@/lib/provider-host/providers-dir";
+import { MISSING_FILE_NAME } from "@/lib/provider-host/providers-lock-format";
+import { type MissingPackage, readMissingFile } from "@/lib/provider-host/providers-missing";
 import { CATALOG_PACKAGE } from "@/lib/provider-install/package-rules";
 import { PACK_FILE_CAP, packText, type ProviderPack, readPack } from "@/lib/provider-install/pack";
 import {
@@ -34,6 +36,7 @@ import {
 import { stagingDirectory } from "@/lib/provider-install/staging";
 import { readProviderTarball } from "@/lib/provider-install/tarball";
 import { PINNED_NPM_KEYS, verifyProvenance } from "@/lib/provider-install/verify";
+import { type AdmissionLimits, START_LIMITS } from "../../../scripts/providers-admit-each";
 import {
   ADMISSION_TIMEOUT_MS,
   catalog,
@@ -49,7 +52,13 @@ import {
 import { packageRow } from "../../helpers/package-catalog";
 import { type SessionPackage, sessionPackageFiles } from "../../helpers/package-session-fixture";
 import { platformTimeoutMs } from "../../helpers/platform-timeout";
-import { lockEntryOf, removeScratch, scratchDirectory, writeLock } from "../../helpers/provider-artifacts";
+import {
+  FIXTURE_ENTRY,
+  lockEntryOf,
+  removeScratch,
+  scratchDirectory,
+  writeLock,
+} from "../../helpers/provider-artifacts";
 import {
   attestationsUrl,
   type CatalogVersion,
@@ -160,6 +169,7 @@ function channel(
     bundled?: string | undefined;
     admitProgram?: string;
     admissionTimeoutMs?: number;
+    eachLimits?: AdmissionLimits;
     failing?: string;
     verifiedCatalogs?: readonly string[];
     built?: readonly string[];
@@ -174,6 +184,7 @@ function channel(
     bundled: "bundled" in options ? options.bundled : BUNDLED,
     admitProgram: options.admitProgram ?? ADMIT_PROGRAM,
     admissionTimeoutMs: options.admissionTimeoutMs ?? ADMISSION_TIMEOUT_MS,
+    eachLimits: options.eachLimits ?? START_LIMITS,
     keys: [...PINNED_NPM_KEYS, TEST_REGISTRY_KEY],
     // A package built here has no provenance: its check passes for a catalog unless the case names the version in
     // `verifiedCatalogs`, whose provenance is then checked for real, and for a provider package named in `built`.
@@ -230,6 +241,7 @@ describe("the command line", () => {
       trustedRoot: null,
       ownedOut: false,
       trial: false,
+      each: false,
       report: null,
       from: null,
       offline: false,
@@ -265,6 +277,7 @@ describe("the command line", () => {
       trustedRoot: "/t",
       ownedOut: true,
       trial: true,
+      each: false,
       report: "/r.json",
       from: "/p.json",
       offline: true,
@@ -272,6 +285,7 @@ describe("the command line", () => {
       registrySeconds: 600,
     });
     expect(installArguments(["--set", set, "--out", "/o", "--registry-seconds=1"])?.registrySeconds).toBe(1);
+    expect(installArguments(["--set", set, "--each", "--out", "/o"])?.each).toBe(true);
     for (const argv of [
       [],
       ["--set", set],
@@ -284,6 +298,8 @@ describe("the command line", () => {
       ["--set", set, "--out", "/o", "--owned-out=/o"],
       ["--set", set, "--out", "/o", "--trial", "--trial"],
       ["--set", set, "--out", "/o", "--trial=yes"],
+      ["--set", set, "--out", "/o", "--each", "--each"],
+      ["--set", set, "--out", "/o", "--each", "--trial"],
       ["--set", set, "--out", "/o", "--report", "r.json"],
       ["--set", set, "--out", "/o", "--report"],
       ["--set", set, "--out", "/o", "--offline"],
@@ -321,7 +337,7 @@ describe("the command line", () => {
   test("the usage lists both subcommands of every channel", () => {
     expect(USAGE).toContain("libredb-studio providers lock --dir <absolute directory>");
     expect(USAGE).toContain(
-      "libredb-studio providers install --set <absolute file> --out <absolute directory> [--grants <absolute file>] [--previous <absolute directory>] [--sigstore-trusted-root <absolute file>] [--owned-out] [--trial] [--report <absolute file>] [--from <absolute file>] [--offline] [--keep <absolute file>] [--registry-seconds <seconds>]",
+      "libredb-studio providers install --set <absolute file> --out <absolute directory> [--grants <absolute file>] [--previous <absolute directory>] [--sigstore-trusted-root <absolute file>] [--owned-out] [--trial] [--each] [--report <absolute file>] [--from <absolute file>] [--offline] [--keep <absolute file>] [--registry-seconds <seconds>]",
     );
     expect(USAGE).toContain(
       "libredb-studio providers catalog --report <absolute file> [--sigstore-trusted-root <absolute file>] [--from <absolute file>] [--offline] [--keep <absolute file>] [--registry-seconds <seconds>]",
@@ -990,7 +1006,7 @@ describe("a set that names a package Studio ships", () => {
     }
   });
 
-  test("a grants row for a package neither the set nor Studio holds is refused by its own row number", async () => {
+  test("a grants row for a package neither the set nor Studio holds is skipped and printed, and the set is installed", async () => {
     const grants = `${fresh("grants")}.json`;
     const digest = `sha256:${"0".repeat(64)}`;
     fs.writeFileSync(
@@ -1003,12 +1019,11 @@ describe("a set that names a package Studio ships", () => {
     const out = fresh("out");
     const set = writeSet([SHIPPED_IN_SET, REDIS_IN_SET]);
     const result = await run(["--set", set, "--out", out, "--grants", grants], channel({ bundled: STUDIO }));
-    expect(result.code).toBe(1);
-    expect(result.err).toEqual([
-      `install-lock: ${stagingDirectory(out)}: providers:lock: ${grants}: row 1 grants nobody of @libredb/provider-nobody 1.0.0, a package the directory does not hold`,
-      "providers:install wrote nothing to --out",
-    ]);
-    expect(fs.existsSync(out)).toBe(false);
+    expect([result.code, result.err]).toEqual([0, []]);
+    expect(result.out).toContain(
+      `providers:install: ${grants}: row 1 grants nobody of @libredb/provider-nobody 1.0.0, a package the set does not hold, so the row is not used`,
+    );
+    expect(fs.existsSync(path.join(out, "providers.missing.json"))).toBe(false);
   });
 
   test("the server's boot serves that package from Studio's own directory, and the others from the installed one", async () => {
@@ -1260,6 +1275,20 @@ describe("the registry", () => {
     );
     expect(error).toBeInstanceOf(RegistryReadError);
     expect((error as RegistryReadError).url).toBe(closed);
+  });
+
+  test("registryFetch says a failure in one line, as a report holds it, also where OpenSSL ends its message with a line feed", async () => {
+    const cause = new Error(
+      "80FB:error:0A00010B:SSL routines:tls_validate_record_header:wrong version number:tls.c:77:\n",
+    );
+    const fetching = spyOn(globalThis, "fetch").mockRejectedValue(new TypeError("fetch failed", { cause }));
+    try {
+      await expect(registryFetch("https://npm.example.test/a", 100)).rejects.toThrow(
+        new RegistryReadError("https://npm.example.test/a", `fetch failed: ${cause.message.trim()}`),
+      );
+    } finally {
+      fetching.mockRestore();
+    }
   });
 });
 
@@ -2858,4 +2887,412 @@ describe("the catalog command, providers catalog", () => {
     assertOwnExit(run, "the installer's command line");
     expect([run.exitCode, run.stdout.toString(), run.stderr.toString()]).toEqual([2, "", `${USAGE}\n`]);
   }, 60_000);
+});
+
+describe("an install of a start, --each", () => {
+  const VERSION = "1.0.0";
+  const CATALOG_VERSION = "1.3.0";
+  const nameOf = (short: string) => `@libredb/provider-each${short}`;
+  const engineOf = (short: string) => `acmeeach${short}`;
+
+  /** The package of `short` at 1.0.0, its entry running `top` first, beside `extra` files. */
+  function built(short: string, top = "", extra: Record<string, string> = {}): CatalogVersion {
+    const files = sessionPackageFiles({ name: nameOf(short), engine: engineOf(short) });
+    return packageVersion(VERSION, {
+      "package.json": `${JSON.stringify({ name: nameOf(short), version: VERSION, type: "module" })}\n`,
+      ...files,
+      [FIXTURE_ENTRY]: `${top}\n${files[FIXTURE_ENTRY]}`,
+      ...extra,
+    });
+  }
+
+  type Row = Record<string, unknown>;
+
+  /**
+   * The catalog `version` with a row of each package of `packages`, `rows` changing one or adding versions, and a
+   * `products.json` that names the engine of `a` and a product beside it.
+   */
+  function catalogOf(
+    packages: Readonly<Record<string, CatalogVersion>>,
+    rows: Readonly<Record<string, Readonly<Record<string, Row>>>> = {},
+    version = CATALOG_VERSION,
+    products: string | null = JSON.stringify({
+      schema: "libredb.provider-products/1",
+      products: [
+        { id: "x", name: "Acme One", kind: "engine", engine: engineOf("a"), package: nameOf("a"), version: VERSION },
+        {
+          id: "y",
+          name: "Acme Like",
+          kind: "compatible",
+          engine: engineOf("a"),
+          package: nameOf("a"),
+          version: VERSION,
+        },
+      ],
+    }),
+  ): CatalogVersion {
+    const document = JSON.parse(fs.readFileSync(path.join(FIXTURES, `catalog-${version}.json`), "utf8"));
+    for (const [short, { integrity }] of Object.entries(packages)) {
+      const row = (at: string, change: Row) => ({
+        integrity: at === VERSION ? integrity : `sha512-${"A".repeat(86)}==`,
+        contract: "0.1",
+        engines: [engineOf(short)],
+        native: false,
+        stateDirectory: false,
+        unpackedSize: 1,
+        withdrawn: null,
+        review: null,
+        ...change,
+      });
+      const changed = { [VERSION]: {}, ...rows[short] };
+      document.packages[nameOf(short)] = Object.fromEntries(
+        Object.entries(changed).map(([at, change]) => [at, row(at, change)]),
+      );
+    }
+    return packageVersion(version, {
+      "package.json": `${JSON.stringify({ name: CATALOG_PACKAGE, version })}\n`,
+      "catalog.json": JSON.stringify(document),
+      ...(products === null ? {} : { "products.json": products }),
+    });
+  }
+
+  const archiveOf = ({ tarball }: CatalogVersion) => Buffer.from(tarball).toString("base64");
+
+  /** A pack of `catalog` and `packages`, an archive of `damaged` with its last byte changed. */
+  function packOf(
+    catalog: CatalogVersion,
+    packages: Readonly<Record<string, CatalogVersion>>,
+    damaged: readonly string[] = [],
+  ): string {
+    const file = `${fresh("pack")}.json`;
+    const { version, integrity } = catalog;
+    const held = Object.entries(packages).map(([short, pkg]) => {
+      const bytes = Uint8Array.from(pkg.tarball);
+      if (damaged.includes(short)) bytes[bytes.length - 1] = (bytes.at(-1) as number) ^ 1;
+      return {
+        name: nameOf(short),
+        version: pkg.version,
+        integrity: pkg.integrity,
+        archive: archiveOf({ ...pkg, tarball: bytes }),
+      };
+    });
+    fs.writeFileSync(
+      file,
+      packText({ catalog: { version, integrity, archive: archiveOf(catalog), proof: null }, packages: held }),
+    );
+    return file;
+  }
+
+  /** A channel whose registry gives no answer, or answers every URL with the status `answers`. */
+  const registry = (answers: number | null, over: Parameters<typeof channel>[0] = {}) =>
+    channel({
+      fetch: (url) => {
+        const reason = answers === null ? "the connection was refused" : `the registry answered HTTP ${answers}`;
+        throw new RegistryReadError(url, reason, answers === null ? null : `HTTP ${answers}`);
+      },
+      ...over,
+    });
+
+  interface Given {
+    readonly set: Readonly<Record<string, CatalogVersion>>;
+    readonly catalog: CatalogVersion;
+    readonly pack: string | null;
+    readonly flags?: readonly string[];
+  }
+
+  /** Runs the install of `given` with `--each`; its exit code, lines and report, and what is in `--out`. */
+  async function start({ set, catalog, pack, flags = [] }: Given, over = registry(null)) {
+    const out = fresh("out");
+    const report = `${fresh("report")}.json`;
+    const pins = Object.entries(set).map(([short, { version, integrity }]) => ({
+      name: nameOf(short),
+      version,
+      integrity,
+    }));
+    const from = pack === null ? [] : ["--from", pack];
+    const argv = ["--set", writeSet(pins, catalog), "--out", out, "--each", "--report", report, ...from, ...flags];
+    const result = await run(argv, over);
+    const isWritten = fs.existsSync(out);
+    const at = (file: string) => path.join(out, file);
+    const missing: readonly MissingPackage[] = isWritten ? readMissingFile(out).packages : [];
+    return {
+      ...result,
+      report: installReportAt(report),
+      reads: over.reads,
+      isWritten,
+      locked: isWritten
+        ? JSON.parse(fs.readFileSync(at("providers.lock.json"), "utf8")).entries.map(
+            (entry: { name: string }) => entry.name,
+          )
+        : null,
+      directories: isWritten && fs.existsSync(at("@libredb")) ? fs.readdirSync(at("@libredb")).sort() : [],
+      missing,
+      entries: isWritten ? fs.readdirSync(out).sort() : [],
+    };
+  }
+
+  test("a changed archive and a registry that does not answer leave that package out, named with its engine, and the others are written", async () => {
+    const set = { a: built("a"), b: built("b"), c: built("c") };
+    const catalog = catalogOf(set);
+    const found = await start({ set, catalog, pack: packOf(catalog, set, ["a"]) });
+    expect([found.code, found.locked, found.directories]).toEqual([
+      0,
+      [nameOf("b"), nameOf("c")],
+      ["provider-eachb", "provider-eachc"],
+    ]);
+    const sentence = `the pack does not hold it with the sha512 the set pins, and ${packumentOf(CATALOG_PACKAGE)}: the connection was refused`;
+    expect(found.missing).toEqual([
+      {
+        name: nameOf("a"),
+        version: VERSION,
+        rule: "install-kept-damaged",
+        sentence,
+        about: { registry: "registry.npmjs.org" },
+        engines: [{ id: engineOf("a"), name: "Acme One", products: ["Acme Like"] }],
+      },
+    ]);
+    expect(found.entries).toEqual(["@libredb", "providers.lock.json", MISSING_FILE_NAME]);
+    expect(found.err).toEqual([`install-kept-damaged: ${nameOf("a")}@${VERSION}: ${sentence}`]);
+    expect(found.out.filter((line) => line.startsWith("@libredb/") && line.includes("sha512-"))).toHaveLength(2);
+    expect([found.report.outcome, found.report.each]).toEqual(["written", true]);
+    expect(found.report.packages.map(({ outcome, lockDigest }) => [outcome, lockDigest !== null])).toEqual([
+      ["refused", false],
+      ["passed", true],
+      ["passed", true],
+    ]);
+  });
+
+  test("nothing left out writes what an install by hand writes, and no file of missing packages", async () => {
+    const set = { a: built("a"), b: built("b") };
+    const catalog = catalogOf(set);
+    const found = await start({ set, catalog, pack: packOf(catalog, set) });
+    expect([found.code, found.err, found.reads]).toEqual([0, [], []]);
+    expect(found.entries).toEqual(["@libredb", "providers.lock.json"]);
+    expect([found.report.each, found.report.refusals, found.report.notNewest]).toEqual([true, [], undefined]);
+  });
+
+  test("a registry that gives no answer is asked once, and one that answers each package by a status is asked for each", async () => {
+    const set = { a: built("a"), b: built("b"), c: built("c") };
+    const catalog = catalogOf(set);
+    const pack = packOf(catalog, { c: set.c });
+    const silent = await start({ set, catalog, pack });
+    // The one read of the newest catalog, which the sentence of each package names.
+    expect([silent.code, silent.reads, silent.locked]).toEqual([0, [packumentOf(CATALOG_PACKAGE)], [nameOf("c")]]);
+    expect(silent.missing.map(({ rule, about }) => [rule, about.reason])).toEqual([
+      ["install-kept-gone", undefined],
+      ["install-kept-gone", undefined],
+    ]);
+    const answering = await start({ set, catalog, pack }, registry(404));
+    expect([answering.code, answering.reads.length, answering.locked]).toEqual([0, 3, [nameOf("c")]]);
+    expect(answering.missing.map(({ rule, about }) => [rule, about])).toEqual([
+      ["install-kept-gone", { registry: "registry.npmjs.org", reason: "HTTP 404" }],
+      ["install-kept-gone", { registry: "registry.npmjs.org", reason: "HTTP 404" }],
+    ]);
+    const judges = `https://registry.npmjs.org/@libredb%2fprovider-catalog: the registry answered HTTP 404, so the pack's catalog 1.3.0 judges the set`;
+    expect(answering.out).toContain(`providers:install: ${judges}`);
+    expect(answering.report.notNewest).toEqual([judges]);
+  });
+
+  test("a newest catalog this Studio cannot use leaves the judgement to the pack's, and one lost copy takes no other package away", async () => {
+    const set = { a: built("a"), b: built("b") };
+    const catalog = catalogOf(set);
+    const pack = packOf(catalog, { b: set.b });
+    const newer = "1.3.1";
+    const later = catalogOf(set, {}, newer);
+    const document = JSON.parse(fs.readFileSync(path.join(FIXTURES, `catalog-${newer}.json`), "utf8"));
+    const ofLaterForm = packageVersion(newer, {
+      "package.json": `${JSON.stringify({ name: CATALOG_PACKAGE, version: newer })}\n`,
+      "catalog.json": JSON.stringify({ ...document, schema: "libredb.provider-catalog/2" }),
+    });
+    const untagged = registryResponses([catalog], CATALOG_VERSION);
+    untagged.set(packumentOf(CATALOG_PACKAGE), new TextEncoder().encode("{}"));
+    /** The registry with `newer` as its newest, its document changed by `change`. */
+    type Packument = { versions: Record<string, { dist: { signatures: { keyid: string }[] } }> };
+    const changed = (change: (packument: Packument) => void) => {
+      const responses = registryResponses([catalog, later], newer);
+      const packument = JSON.parse(new TextDecoder().decode(responses.get(packumentOf(CATALOG_PACKAGE))));
+      change(packument);
+      return responses.set(packumentOf(CATALOG_PACKAGE), new TextEncoder().encode(JSON.stringify(packument)));
+    };
+    const noVersion = changed((packument) => void Object.assign(packument, { "dist-tags": { latest: `${newer}\n` } }));
+    const twoLines = changed(({ versions }) => {
+      for (const signature of versions[newer]?.dist.signatures ?? []) signature.keyid = "SHA256:a\nb";
+    });
+    const cases: readonly (readonly [string, Parameters<typeof channel>[0]])[] = [
+      [
+        `${CATALOG_PACKAGE}@${newer}: catalog-shape: /schema is value-not-allowed`,
+        { responses: registryResponses([catalog, ofLaterForm], newer) },
+      ],
+      [
+        `${CATALOG_PACKAGE}@${newer}: install-provenance: the registry lists no attestations for this version`,
+        { responses: registryResponses([catalog, later], newer), verifiedCatalogs: [newer] },
+      ],
+      [
+        `${CATALOG_PACKAGE}@${CATALOG_VERSION}: install-catalog-rollback: the registry names no latest version of the catalog, so its newest withdrawals cannot be read`,
+        { responses: untagged },
+      ],
+      [
+        `${CATALOG_PACKAGE}@${CATALOG_VERSION}: install-catalog-rollback: the registry names no latest version of the catalog, so its newest withdrawals cannot be read`,
+        { responses: noVersion },
+      ],
+      [
+        `${CATALOG_PACKAGE}@${newer}: install-registry-signature: signature 0 names key SHA256:a b, which is not a pinned npm registry key`,
+        { responses: twoLines },
+      ],
+    ];
+    for (const [reason, over] of cases) {
+      // oxlint-disable-next-line no-await-in-loop -- one run after the other.
+      const found = await start({ set, catalog, pack }, channel(over));
+      expect([found.code, found.locked]).toEqual([0, [nameOf("b")]]);
+      expect(found.missing.map(({ name, rule }) => [name, rule])).toEqual([[nameOf("a"), "install-kept-gone"]]);
+      const judges = `${reason}, so the pack's catalog ${CATALOG_VERSION} judges the set`;
+      expect(found.out).toContain(`providers:install: ${judges}`);
+      expect(found.report.notNewest).toEqual([judges]);
+    }
+    // The set pins a catalog newer than the pack's and the registry's, so what was withdrawn since is not known.
+    const behind = await start(
+      { set, catalog: later, pack },
+      channel({ responses: registryResponses([catalog], CATALOG_VERSION) }),
+    );
+    expect([behind.code, behind.locked]).toEqual([0, [nameOf("b")]]);
+    const unknown = "so a withdrawal in between is not known";
+    const pinned = `${CATALOG_PACKAGE}@${newer}: the set pins it, and the newest catalog of the registry and the pack is ${CATALOG_VERSION}, ${unknown}`;
+    expect(behind.out).toContain(`providers:install: ${pinned}`);
+    expect(behind.report.notNewest).toEqual([pinned]);
+    // The same while the registry gives no catalog: what kept it from giving one, and that the pack's is older.
+    const alone = await start({ set, catalog: later, pack }, channel({ responses: untagged }));
+    expect([alone.code, alone.locked]).toEqual([0, [nameOf("b")]]);
+    expect(alone.report.notNewest).toEqual([
+      expect.stringContaining(`so the pack's catalog ${CATALOG_VERSION} judges the set`),
+      `${CATALOG_PACKAGE}@${CATALOG_VERSION}: the pack's catalog is older than ${CATALOG_PACKAGE}@${newer}, which the set was made with, ${unknown}`,
+    ]);
+  });
+
+  test("without a pack the registry gives the catalog, and a package it has no answer for is not fetched", async () => {
+    const set = { a: built("a"), b: built("b") };
+    const catalog = catalogOf(set, {}, CATALOG_VERSION, null);
+    const responses = registryResponses([catalog], CATALOG_VERSION);
+    const fetch: RegistryFetch = async (url) => {
+      const bytes = responses.get(url);
+      if (bytes === undefined) throw new RegistryReadError(url, "the connection was reset");
+      return bytes;
+    };
+    const found = await start({ set, catalog, pack: null }, channel({ fetch }));
+    expect([found.code, found.locked, found.directories]).toEqual([0, [], []]);
+    expect(found.reads.at(-1)).toBe(packumentOf(nameOf("a")));
+    // The catalog has no list of products, so each engine has its id as its name.
+    expect(found.missing.map(({ rule, engines }) => [rule, engines])).toEqual(
+      ["a", "b"].map((short) => [
+        "install-not-fetched",
+        [{ id: engineOf(short), name: engineOf(short), products: [] }],
+      ]),
+    );
+  });
+
+  test("a withdrawn version is left out without being read, with what the catalog says and the version to take instead", async () => {
+    const set = { a: built("a"), b: built("b") };
+    const withdrawn = { withdrawn: { reason: "it lost writes", advisory: "GHSA-aaaa-bbbb-cccc" } };
+    const rows = { [VERSION]: withdrawn, "1.0.1": {}, "1.2.0": { contract: "9.9" }, "0.9.0": {}, "1.1.0": withdrawn };
+    const catalog = catalogOf(set, { a: rows });
+    const found = await start({ set, catalog, pack: packOf(catalog, set) });
+    expect([found.code, found.locked]).toEqual([0, [nameOf("b")]]);
+    expect(found.missing.map(({ rule, about }) => [rule, about])).toEqual([
+      ["install-withdrawn", { reason: "it lost writes", replacement: "1.0.1" }],
+    ]);
+    const last = catalogOf(set, { a: { [VERSION]: withdrawn } });
+    const none = await start({ set, catalog: last, pack: packOf(last, { b: set.b }) }, registry(null));
+    expect([none.reads.length, none.missing[0]?.about]).toEqual([1, { reason: "it lost writes" }]);
+  });
+
+  test("a package a rule refuses, one the lock refuses and a row of the grants file for another version are each left out alone", async () => {
+    const set = {
+      a: built("a"),
+      b: packageVersion(VERSION, { "package.json": "{}\n" }),
+      c: built("c", "", { "dist/reads.js": "const load = require;" }),
+      d: built("d"),
+    };
+    const catalog = catalogOf(set);
+    const grants = `${fresh("grants")}.json`;
+    const digest = `sha256:${"0".repeat(64)}`;
+    fs.writeFileSync(
+      grants,
+      JSON.stringify([packageRow({ name: nameOf("a"), version: "0.9.0", digest }, engineOf("a"))]),
+    );
+    const found = await start({ set, catalog, pack: packOf(catalog, set), flags: ["--grants", grants] });
+    expect([found.code, found.locked, found.directories]).toEqual([0, [nameOf("d")], ["provider-eachd"]]);
+    expect(found.missing.map(({ name, rule, about }) => [name, rule, about])).toEqual([
+      [nameOf("a"), "install-grants-row", { rowVersion: "0.9.0" }],
+      [nameOf("b"), "install-contract", {}],
+      [nameOf("c"), "install-lock", {}],
+    ]);
+    expect(found.missing[0]?.sentence).toBe(
+      `${grants}: row 0 grants ${engineOf("a")} of ${nameOf("a")} 0.9.0, and the directory holds ${nameOf("a")} at version ${VERSION}`,
+    );
+  });
+
+  test("a row for an older version beside one for this version is not used and printed, and a row for other files leaves the package out", async () => {
+    const set = { a: built("a") };
+    const catalog = catalogOf(set);
+    const pack = packOf(catalog, set);
+    const first = await start({ set, catalog, pack });
+    const digest = first.report.packages[0]?.lockDigest as string;
+    const rowsAt = (rows: readonly (readonly [string, string])[]) => {
+      const file = `${fresh("grants")}.json`;
+      const list = rows.map(([version, of]) => packageRow({ name: nameOf("a"), version, digest: of }, engineOf("a")));
+      fs.writeFileSync(file, JSON.stringify(list));
+      return file;
+    };
+    const other = `sha256:${"0".repeat(64)}`;
+    const both = rowsAt([
+      ["0.9.0", other],
+      [VERSION, digest],
+    ]);
+    const granted = await start({ set, catalog, pack, flags: ["--grants", both] });
+    expect([granted.code, granted.err, granted.report.packages[0]?.ungrantedEngines]).toEqual([0, [], []]);
+    expect(granted.out).toContain(
+      `providers:lock: ${both}: row 0 grants ${engineOf("a")} of ${nameOf("a")} 0.9.0, and the directory holds ${nameOf("a")} at version ${VERSION}, so the row is not used`,
+    );
+    const changed = await start({ set, catalog, pack, flags: ["--grants", rowsAt([[VERSION, other]])] });
+    expect(changed.missing.map(({ rule, about }) => [rule, about])).toEqual([["install-grants-row", {}]]);
+    expect([changed.code, changed.locked]).toEqual([0, []]);
+  });
+
+  test("one that ends the child, one that loops and one the admission refuses are left out, and the other is written", async () => {
+    const set = {
+      a: built("a", "process.exit(0);"),
+      b: built("b"),
+      c: built("c", "for (const end = Date.now() + 20_000; Date.now() < end; ) {}"),
+      d: built("d", "throw new Error();"),
+    };
+    const catalog = catalogOf(set);
+    const eachLimits = { ...START_LIMITS, silenceMs: 1_500 };
+    const found = await start({ set, catalog, pack: packOf(catalog, set) }, registry(null, { eachLimits }));
+    expect([found.code, found.locked]).toEqual([0, [nameOf("b")]]);
+    expect(found.missing.map(({ rule }) => rule)).toEqual([
+      "install-admission-ended",
+      "install-admission-silent",
+      "install-admission",
+    ]);
+    expect(found.report.timing.admissionMs).not.toBeNull();
+  });
+
+  test("what concerns no single package refuses the whole, and nothing is written", async () => {
+    const set = { a: built("a", "process.exit(0);"), b: built("b", "process.exit(0);"), c: built("c") };
+    const catalog = catalogOf(set);
+    const grants = `${fresh("grants")}.json`;
+    fs.writeFileSync(grants, "[");
+    const unreadable = await start({ set, catalog, pack: packOf(catalog, set), flags: ["--grants", grants] });
+    expect([unreadable.code, unreadable.report.refusals.map(({ rule }) => rule)]).toEqual([1, ["install-grants"]]);
+    const noCatalog = await start({ set, catalog, pack: null });
+    expect([noCatalog.code, noCatalog.report.outcome]).toEqual([3, "registry-failed"]);
+    const eachLimits = { ...START_LIMITS, laterRunsMs: 0 };
+    const unfinished = await start({ set, catalog, pack: packOf(catalog, set) }, registry(null, { eachLimits }));
+    expect([unfinished.code, unfinished.report.refusals.map(({ rule }) => rule)]).toEqual([
+      1,
+      ["install-admission-ended", "install-admission-ended", "install-admission-unfinished"],
+    ]);
+    expect([unreadable, noCatalog, unfinished].map(({ isWritten }) => isWritten)).toEqual([false, false, false]);
+    expect(unfinished.report.packages.map(({ outcome }) => outcome)).toEqual(["refused", "refused", "passed"]);
+    expect(leftovers(scratch)).toEqual([]);
+  });
 });

@@ -7,14 +7,18 @@
  * package this process admits; this file runs in its own process (tests/run-tests.ts).
  */
 import { afterAll, describe, expect, spyOn, test } from "bun:test";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import * as fs from "node:fs";
 import path from "node:path";
+import type { Readable } from "node:stream";
 import { LOCK_FILE_NAME } from "@/lib/provider-host/providers-lock-format";
 import { HELD_EDITOR_LANGUAGES } from "@/lib/db/held-editor-languages";
 import type { BootAdmission } from "@/lib/provider-host/boot";
 import * as providersLock from "@/lib/provider-host/providers-lock";
 import { type EditableEngine, withUrlForm } from "../../helpers/package-catalog";
 import { type SessionPackage, sessionPackageFiles } from "../../helpers/package-session-fixture";
+import { platformTimeoutMs } from "../../helpers/platform-timeout";
 import { FIXTURE_ENTRY, removeScratch, scratchDirectory } from "../../helpers/provider-artifacts";
 import {
   ADMISSION_RESULT_SCHEMA,
@@ -345,6 +349,9 @@ describe("the child admission", () => {
       ["--bundled", bundled, "--bundled", bundled, "--operator", operator, "--result", result],
       ["--bundled", bundled, "--operator", operator, "--result", result, "--grants", result],
       ["--bundled", bundled, "--operator", operator, "--result", result, "extra"],
+      ["--bundled", bundled, "--operator", operator, "--result", result, "--progress-fd", "1"],
+      ["--bundled", bundled, "--operator", operator, "--result", result, "--progress-fd=3", "--progress-fd=3"],
+      ["--bundled", bundled, "--operator", operator, "--progress-fd=3"],
     ];
     for (const argv of lines) {
       expect(admitArguments(argv)).toBeNull();
@@ -352,12 +359,40 @@ describe("the child admission", () => {
       expect([argv, await run(argv)]).toEqual([argv, { code: 2, errors: [USAGE] }]);
     }
     expect(fs.existsSync(result)).toBe(false);
-    expect(admitArguments(["--operator", operator, "--result", result, "--bundled", bundled])).toEqual({
-      bundled,
-      operator,
-      result,
-    });
+    const read = { bundled, operator, result };
+    const argv = ["--operator", operator, "--result", result, "--bundled", bundled];
+    expect(admitArguments(argv)).toEqual({ ...read, saysProgress: false });
+    for (const flag of [["--progress-fd", "3"], ["--progress-fd=3"]]) {
+      expect(admitArguments([...flag, ...argv])).toEqual({ ...read, saysProgress: true });
+    }
   });
+
+  test(
+    "with --progress-fd 3 it says which package it is about to import before the package's first line runs, and when it is through",
+    async () => {
+      const program = path.resolve(import.meta.dir, "..", "..", "..", "scripts", "providers-admit.ts");
+      const words = async (packages: readonly Planted[]) => {
+        const argv = ["--bundled", directory("bundled", []), "--operator", directory("operator", packages)];
+        const child = spawn(process.execPath, [program, ...argv, "--result", resultPath(), "--progress-fd", "3"], {
+          stdio: ["ignore", "ignore", "ignore", "pipe"],
+        });
+        let said = "";
+        (child.stdio[3] as Readable).setEncoding("utf8").on("data", (text: string) => {
+          said += text;
+        });
+        const [code] = await once(child, "close");
+        return [code, said];
+      };
+      const first = { name: "@libredb/provider-says-first", engine: "acmesaysfirst" };
+      const ends = { name: "@libredb/provider-says-second", engine: "acmesayssecond" };
+      const files = sessionPackageFiles(ends);
+      const extra = { [FIXTURE_ENTRY]: `process.exit(0);\n${files[FIXTURE_ENTRY]}` };
+      const begun = `at ${first.name}@1.0.0\n`;
+      expect(await words([first])).toEqual([0, `${begun}end\n`]);
+      expect(await words([first, { ...ends, extra }])).toEqual([0, `${begun}at ${ends.name}@1.0.0\n`]);
+    },
+    platformTimeoutMs(60_000),
+  );
 
   test("a result file that exists is raised before any package is read, and a failure leaves no result", async () => {
     const bundled = directory("bundled", []);

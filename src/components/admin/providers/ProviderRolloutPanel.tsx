@@ -27,6 +27,21 @@ const STATE_BADGES: Readonly<Record<RolloutReplica["state"], { readonly label: s
     stopped: { label: "Stopped", className: NEUTRAL },
   };
 
+/**
+ * How many packages of the set version it runs `replica` is without, which its lines name. One that runs no version has
+ * none of them: its install failed as a whole.
+ */
+const notLoadedBy = ({ runningVersion, failure }: RolloutReplica): number =>
+  runningVersion === null ? 0 : (failure?.refusals.length ?? 0);
+
+/** The badge of `replica`. */
+function badgeOf(replica: RolloutReplica) {
+  const count = notLoadedBy(replica);
+  return count === 0
+    ? STATE_BADGES[replica.state]
+    : { label: `${count} provider ${count === 1 ? "package" : "packages"} not loaded`, className: DANGER };
+}
+
 export function ProviderRolloutPanel({ state, onRefresh }: { state: Loadable<RolloutAnswer>; onRefresh: () => void }) {
   if (state.kind === "loading") {
     return (
@@ -65,9 +80,13 @@ export function ProviderRolloutPanel({ state, onRefresh }: { state: Loadable<Rol
       </p>
     );
   } else if (desired !== null && replicas.length > 0) {
+    const short = replicas.filter(
+      (replica) => replica.recent && replica.state !== "stopped" && notLoadedBy(replica) > 0,
+    );
+    const without = short.length === 0 ? "" : `, ${short.length} of them without some of its provider packages`;
     summary = (
       <p className="text-sm text-fg-muted">
-        {`Every replica seen in the last 10 minutes that has not stopped runs the desired set, version ${desired.version}.`}
+        {`Every replica seen in the last 10 minutes that has not stopped runs the desired set, version ${desired.version}${without}.`}
       </p>
     );
   }
@@ -115,7 +134,7 @@ export function ProviderRolloutPanel({ state, onRefresh }: { state: Loadable<Rol
                     {replica.runningDigest === null ? "" : <ShortHash value={replica.runningDigest} />}
                   </TableCell>
                   <TableCell className="text-xs whitespace-normal align-top">
-                    <Badge className={STATE_BADGES[replica.state].className}>{STATE_BADGES[replica.state].label}</Badge>
+                    <Badge className={badgeOf(replica).className}>{badgeOf(replica).label}</Badge>
                     {replica.failure !== null && (
                       <ul className="mt-1 space-y-1 font-mono">
                         {replica.failure.refusals.map(({ rule, sentence }) => (

@@ -8,6 +8,8 @@
  *       "outcome": "written" | "would-write" | "refused" | "registry-failed" | "invocation-failed",
  *       "set", "out", "setDigest": "sha256:<hex>" | null,
  *       "catalog": { "pinned": { "version", "sequence" } | null, "newest": { "version", "sequence" } | null },
+ *       "notNewest": [ "<sentence>" ] (where there is one alone),
+ *       "each": true (of a run with --each alone),
  *       "packages": [ { "name", "version", "integrity", "outcome": "passed" | "refused" | "not-judged" | "bundled",
  *                       "bundledVersion" (of a bundled one alone), "engines", "unpackedSize", "native", "stateDirectory", "ungrantedEngines",
  *                       "lockDigest", "manifest" } ],
@@ -16,11 +18,14 @@
  *
  * - `outcome`: `written` (an install, exit 0), `would-write` (a trial that passed every step, exit 0), `refused`
  *   (exit 1), `registry-failed` (exit 3) or `invocation-failed` (exit 2 once the command line was read). The first two
- *   hold no refusal and a set digest; every other holds at least one refusal.
+ *   hold no refusal and a set digest; every other holds at least one refusal. An install with `each`, in which a package
+ *   that cannot be used is left out by itself, is `written` with a refusal of each package it left out and no other.
  * - `setDigest`: the set's digest as the installer prints it, null when the set could not be read.
  * - `catalog`: the version and sequence of the pinned catalog and of the registry's newest, each null when not read.
  *   With `--from` and a proven catalog in the pack, both name the one catalog that judged the set, the pack's or the
  *   registry's newest, which need not be the one the set pins.
+ * - `notNewest`: why the catalog that judged the set may not be the newest there is, so that a withdrawal may not be known:
+ *   the registry gave none this Studio can use, or the set pins a newer one. Each is a line on standard output too.
  * - `packages`: each package of the set, in its order. `outcome` is `bundled` when Studio ships a package of its name,
  *   so Studio's own is used and nothing of this one is read or installed, every member below null, `version` the one the
  *   set pins and `bundledVersion` the one Studio ships; `refused` when a refusal names the package version as its
@@ -138,7 +143,11 @@ export interface InstallReport {
   readonly set: string;
   readonly out: string;
   readonly setDigest: string | null;
+  /** Stated by an install that leaves out each package it cannot use by itself (`--each`), and by no other run. */
+  readonly each?: true;
   readonly catalog: { readonly pinned: CatalogVersionRead | null; readonly newest: CatalogVersionRead | null };
+  /** That the registry gave no newest catalog this Studio can use, or that the set pins a newer one; stated only then. */
+  readonly notNewest?: readonly string[];
   readonly packages: readonly InstallReportPackage[];
   readonly refusals: readonly RunRefusal[];
   readonly timing: RunTiming & { readonly admissionMs: number | null };
@@ -202,6 +211,8 @@ type Shape =
   | { readonly kind: "count" }
   | { readonly kind: "positive" }
   | { readonly kind: "boolean" }
+  /** The value true alone, of a member that says something by being there. */
+  | { readonly kind: "true" }
   | { readonly kind: "enum"; readonly values: readonly string[] }
   | { readonly kind: "nullable"; readonly of: Shape }
   | { readonly kind: "list"; readonly of: Shape }
@@ -253,14 +264,16 @@ const BOOLEAN: Shape = { kind: "boolean" };
 const CATALOG_VERSION = object({ version: VERSION, sequence: { kind: "positive" } });
 const RUN_REFUSAL = object({ rule: RULE, subject: TEXT, sentence: TEXT });
 
-const INSTALL_REPORT = object({
+const INSTALL_REPORT_MEMBERS: Record<string, Shape> = {
   schema: oneOf(INSTALL_REPORT_SCHEMA),
   mode: oneOf("trial", "install"),
   outcome: oneOf("written", "would-write", "refused", "registry-failed", "invocation-failed"),
   set: TEXT,
   out: TEXT,
   setDigest: nullable(form((text) => DIGEST_FORM.test(text))),
+  each: { kind: "true" },
   catalog: object({ pinned: nullable(CATALOG_VERSION), newest: nullable(CATALOG_VERSION) }),
+  notNewest: list(TEXT),
   packages: list(
     object(
       {
@@ -282,7 +295,8 @@ const INSTALL_REPORT = object({
   ),
   refusals: list(RUN_REFUSAL),
   timing: object({ startedAt: TIMESTAMP, durationMs: COUNT, admissionMs: nullable(COUNT) }),
-});
+};
+const INSTALL_REPORT = object(INSTALL_REPORT_MEMBERS, ["each", "notNewest"]);
 
 const CATALOG_REPORT = object({
   schema: oneOf(CATALOG_REPORT_SCHEMA),
@@ -316,6 +330,9 @@ function check(value: unknown, shape: Shape, pointer: string, refusals: ReportRe
       return;
     case "boolean":
       if (typeof value !== "boolean") refuse("wrong-type");
+      return;
+    case "true":
+      if (value !== true) refuse("value-not-allowed");
       return;
     case "enum":
       if (typeof value !== "string") refuse("wrong-type");
@@ -371,11 +388,23 @@ function readReport<T>(bytes: Uint8Array, shape: Shape, agrees: (report: T) => R
   return disagreements.length > 0 ? disagreements : deepFreeze(report);
 }
 
+/** Whether the refusals of a written install with `each` are those of the packages it left out, each of them named. */
+function namesLeftOut({ packages, refusals }: InstallReport): boolean {
+  const left = new Set(
+    packages
+      .filter(({ outcome }) => outcome === "refused" || outcome === "not-judged")
+      .map(({ name, version }) => `${name}@${version}`),
+  );
+  const named = new Set(refusals.map(({ subject }) => subject));
+  return left.size === named.size && [...named].every((subject) => left.has(subject));
+}
+
 /** Whether an install outcome agrees with the report's mode, refusals and digest. */
 function installOutcomeAgrees(report: InstallReport): boolean {
-  const { outcome, mode, refusals, setDigest } = report;
+  const { outcome, mode, refusals, setDigest, each } = report;
   if (outcome === "written" || outcome === "would-write") {
-    return mode === (outcome === "written" ? "install" : "trial") && refusals.length === 0 && setDigest !== null;
+    const isRefusalFree = each === true && mode === "install" ? namesLeftOut(report) : refusals.length === 0;
+    return mode === (outcome === "written" ? "install" : "trial") && isRefusalFree && setDigest !== null;
   }
   return refusals.length > 0;
 }

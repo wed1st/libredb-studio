@@ -21,7 +21,10 @@ export type EnginesAccess =
 /** One engine of a row. */
 export interface EngineOfRow {
   readonly id: string;
-  /** Its display name, or its id where its package was refused. */
+  /**
+   * Its display name, or its id where its package was refused. Of a package this server has nothing of but its name, the
+   * package's name stands for both.
+   */
   readonly name: string;
   /** The compatible products its package declares. */
   readonly products: readonly string[];
@@ -34,7 +37,15 @@ export interface EngineRow {
   readonly package: string;
   readonly engines: readonly EngineOfRow[];
   readonly origin: "studio" | "operator";
-  readonly state: ProviderPackageState["state"];
+  /**
+   * `waiting` is a package the newest version installs and this process has not: the next start brings it. `not-loaded`
+   * is one this process could not use when it started.
+   */
+  readonly state: ProviderPackageState["state"] | "waiting" | "not-loaded";
+  /** Whether the next start has it no more, since the newest version does not install it. */
+  readonly leaves: boolean;
+  /** The version the next start has in place of the running one, null where it is the same. */
+  readonly next: string | null;
   /** Its entry of the newest version, null where that holds no choice or no entry of it. */
   readonly saved: boolean | null;
   /** Whether the page ticks it before anybody chose. */
@@ -73,8 +84,8 @@ export interface EngineCopy {
   readonly version: number | null;
   /** Whether the engines it has in use are others than those of the newest version. */
   readonly waits: boolean;
-  /** What kept it from the newest version at its start. */
-  readonly problem: "store" | "choice" | "install" | null;
+  /** What kept it from the newest version at its start; `packages` where it has all but some packages of its version. */
+  readonly problem: "store" | "choice" | "install" | "packages" | null;
   readonly seenAt: string;
 }
 
@@ -112,11 +123,13 @@ export interface EnginesAnswer {
   /** The newest version where it holds a choice that can be read. */
   readonly saved: { readonly version: number; readonly author: string; readonly createdAt: string } | null;
   readonly rows: readonly EngineRow[];
-  /** The packages the saved choice puts in use that are not on this server. */
+  /**
+   * What the saved choice puts in use and no row explains, by engine, or by package where nobody knows its engines.
+   */
   readonly absent: readonly string[];
   /** The entries of `LIBREDB_ENABLED_PROVIDERS` no package on this server names. */
   readonly unknownNames: readonly string[];
-  /** The engines that variable names and this process could not load. */
+  /** The engines that variable names and this process could not load: refused, or left out of the install. */
   readonly refusedNames: readonly string[];
   readonly connections: EngineConnections;
   readonly copies: readonly EngineCopy[];

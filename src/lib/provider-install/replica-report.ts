@@ -9,12 +9,15 @@
  *   (./install-outcome.ts) or without an installer the saved choice of engines (src/lib/provider-host/engine-choice.ts),
  *   both null for neither; `state` `serving`, or `install-failed` with `detail` the JSON `{ failedDigest,
  *   refusals: [{ rule, sentence }], serving: "bundled" }` for a failed install, and for a store that did not answer and
- *   a version that cannot be read; when this process booted; when it was last seen.
+ *   a version that cannot be read; when this process booted; when it was last seen. A process that follows a version
+ *   without some of its packages writes `install-failed` too, with that version and one refusal for each package, its
+ *   sentence beginning `<name> <version>: `; a set version beside a failure is what tells the two apart. So an older
+ *   Studio on the same store reads the row in the form it knows.
  * - Behind the start, which waits for none of it, the row is written and then the rows not seen for 24 hours are pruned;
  *   a store that fails either is logged at error. After a store that did not answer neither is done, since a locked
  *   store file would hold the process still once more, and the timer writes the row.
  * - Every 60 s the row is written again with a new `seenAt`, read afresh from the outcome and the choice, on a timer that
- *   does not hold the process open; a failing write is logged at warn once per run of failures, and at info when it is
+ *   does not hold the process open, and what was installed since the start is read (./waiting.ts); a failing write is logged at warn once per run of failures, and at info when it is
  *   written again. No two writes of this process are out at once: a tick that finds one still out is skipped.
  * - At shutdown the hook stops the timer, waits for what is still being written, and writes the row once more with
  *   `state` `stopped`, no detail and `seenAt` the shutdown, keeping the set version and digest it ran, so the rollout
@@ -25,11 +28,13 @@
 import * as os from "node:os";
 import { logger } from "@/lib/logger";
 import { type EngineChoice, engineChoice } from "@/lib/provider-host/engine-choice";
+import { type NotLoaded, notLoadedPackages } from "@/lib/provider-host/not-loaded";
 import { onShutdown } from "@/lib/shutdown";
 import { getStorageProvider } from "@/lib/storage/factory";
 import type { ProviderSetStore, StoredReplica } from "@/lib/storage/types";
 import { isJsonObject } from "./document-forms";
 import { type ProviderInstallFailure, type ProviderInstallOutcome, providerInstallOutcome } from "./install-outcome";
+import { readWaitingEngines, type WaitingStore } from "./waiting";
 
 /** How often the row is written again, in milliseconds. */
 export const REPLICA_REPORT_INTERVAL_MS = 60_000;
@@ -45,7 +50,7 @@ const STOPPED_WRITE_FAILED =
 
 /** What the reports read and run; register() passes `REPLICA_REPORT_DEPENDENCIES`, a test its stand-ins. */
 export interface ReplicaReportDependencies {
-  readonly store: () => Promise<Pick<ProviderSetStore, "reportReplica" | "pruneReplicas">>;
+  readonly store: () => Promise<Pick<ProviderSetStore, "reportReplica" | "pruneReplicas"> & WaitingStore>;
   readonly hostname: () => string;
   readonly now: () => Date;
   /** Runs `tick` every `ms` milliseconds without holding the process open; answers the stop. */
@@ -76,6 +81,8 @@ export interface ReplicaFacts {
   readonly choice: EngineChoice | null;
   /** When this process booted, where no boot install says so. */
   readonly bootedAt: string;
+  /** The installed packages this process did not load, by the record of its boot. */
+  readonly notLoaded: readonly NotLoaded[];
 }
 
 /** Why this process follows no version of the set although it should, or null: the installer's word, else the choice's. */
@@ -88,11 +95,20 @@ function failureOf({ outcome, choice }: ReplicaFacts): ProviderInstallFailure | 
   return null;
 }
 
+/** A package that is not loaded as a refusal line of the row, which has no member for it. */
+const notLoadedLine = ({ name, version, rule, sentence }: NotLoaded) => ({
+  rule,
+  sentence: `${name} ${version}: ${sentence}`,
+});
+
 /** The row of `facts` for the replica `replica`, seen at `seenAt`. */
 export function replicaRow(facts: ReplicaFacts, replica: string, seenAt: string): StoredReplica {
   const { outcome, choice } = facts;
-  const failure = failureOf(facts);
   const followed = outcome === null ? (choice?.source === "stored" ? choice : null) : outcome.applied;
+  const isShort = followed !== null && facts.notLoaded.length > 0;
+  const failure =
+    failureOf(facts) ??
+    (isShort ? { failedDigest: followed.digest, refusals: facts.notLoaded.map(notLoadedLine) } : null);
   return {
     replica,
     runningVersion: followed?.version ?? null,
@@ -157,7 +173,12 @@ export function replicaFailure(
 export function startProviderReplicaReports(deps: ReplicaReportDependencies = REPLICA_REPORT_DEPENDENCIES): void {
   const replica = deps.hostname();
   const bootedAt = deps.now().toISOString();
-  const facts = (): ReplicaFacts => ({ outcome: providerInstallOutcome(), choice: engineChoice(), bootedAt });
+  const facts = (): ReplicaFacts => ({
+    outcome: providerInstallOutcome(),
+    choice: engineChoice(),
+    bootedAt,
+    notLoaded: notLoadedPackages(),
+  });
   const row = () => replicaRow(facts(), replica, deps.now().toISOString());
   const write = async () => {
     const store = await deps.store();
@@ -187,7 +208,9 @@ export function startProviderReplicaReports(deps: ReplicaReportDependencies = RE
       if (!failing)
         logger.warn(WRITE_FAILED, { route: ROUTE, error: error instanceof Error ? error.message : String(error) });
       failing = true;
+      return;
     }
+    await readWaitingEngines(deps.store);
   };
   // What is being written, null while nothing is. Both writers catch their own failures, so waiting for it never throws.
   let out: Promise<void> | null = null;

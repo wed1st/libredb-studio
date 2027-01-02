@@ -8,7 +8,9 @@
  *
  * A source that narrows the engines carries `types`, the ids in use on this server, worked out once at boot; a source
  * without `types` puts every engine in use. `types` holds only ids a provider package on this server names, those of a
- * refused package among them: such an engine is named, and stays unavailable for its package's refusal. What is in use
+ * refused package among them: such an engine is named, and stays unavailable for its package's refusal. A package an
+ * install left out (./providers-missing.ts) is not on the server: the choice names it in `missing` where it wants it, a
+ * member left out where there is none, and never in `unknown` or `absent`, since its reason is told. What is in use
  * is read from `types` alone (`inUse`, and `readEnabledProviders` in src/lib/db/enabled-providers.ts).
  *
  * The record lives on `globalThis` under a registered symbol, since Next.js bundles the instrumentation, which writes
@@ -26,6 +28,10 @@ export type EngineChoice =
       readonly types: readonly string[];
       /** The entries no provider package on this server names, in the order given. */
       readonly unknown: readonly string[];
+      /** The packages an install left out that serve an entry. */
+      readonly missing?: readonly string[];
+      /** The entries no other package serves. */
+      readonly notLoaded?: readonly string[];
     }
   /** `GOVERNANCE_SOURCE` is set: its catalog of connections decides, not a choice of engines. */
   | { readonly source: "governance" }
@@ -41,6 +47,8 @@ export type EngineChoice =
       readonly newEngines: readonly string[];
       /** The packages the choice puts in use that are not on this server. */
       readonly absent: readonly string[];
+      /** The packages an install left out that the choice puts in use. */
+      readonly missing?: readonly string[];
     }
   /** Nobody chose: the store holds no version, or one of the form without a choice. */
   | { readonly source: "none" }
@@ -60,6 +68,8 @@ export interface PackageOnServer {
   readonly directory: "bundled" | "operator";
   readonly name: string;
   readonly engines: readonly string[];
+  /** An install left it out, so it is not there and none of its engines can be in use. */
+  readonly missing?: true;
 }
 
 /** Decides the engines in use among the packages on the server. */
@@ -73,10 +83,17 @@ export type DecideEngines = (packages: readonly PackageOnServer[]) => EngineChoi
  */
 export function enginesOfEntries(
   entries: readonly EngineEntry[],
-  packages: readonly PackageOnServer[],
-): { readonly types: readonly string[]; readonly newEngines: readonly string[]; readonly absent: readonly string[] } {
+  known: readonly PackageOnServer[],
+): {
+  readonly types: readonly string[];
+  readonly newEngines: readonly string[];
+  readonly absent: readonly string[];
+  readonly missing?: readonly string[];
+} {
   const chosen = new Map(entries.map((entry) => [entry.package, entry.inUse]));
-  const names = new Set(packages.map(({ name }) => name));
+  const names = new Set(known.map(({ name }) => name));
+  const packages = known.filter((pkg) => !pkg.missing);
+  const missing = known.filter((pkg) => pkg.missing && chosen.get(pkg.name) !== false);
   const bundled = packages.filter(({ directory }) => directory === "bundled");
   const bundledEngines = new Set(bundled.flatMap(({ engines }) => engines));
   const types = packages.flatMap(({ directory, name, engines }) => {
@@ -87,8 +104,12 @@ export function enginesOfEntries(
     types: [...new Set(types)],
     newEngines: bundled.filter(({ name }) => !chosen.has(name)).flatMap(({ engines }) => engines),
     absent: entries.filter((entry) => entry.inUse && !names.has(entry.package)).map((entry) => entry.package),
+    ...namesOf(missing),
   };
 }
+
+const namesOf = (missing: readonly PackageOnServer[]) =>
+  missing.length === 0 ? {} : { missing: missing.map(({ name }) => name) };
 
 /**
  * The choice the start's `facts` make, the first that applies: the variable's list, governance, browser storage, then
@@ -103,11 +124,16 @@ export function decideEngines(facts: {
   const { listed, governed, browserStorage, newest } = facts;
   return (packages) => {
     if (listed !== null) {
+      const isListed = ({ engines }: PackageOnServer) => engines.some((engine) => listed.includes(engine));
       const known = new Set(packages.flatMap(({ engines }) => engines));
+      const there = new Set(packages.filter((pkg) => !pkg.missing).flatMap(({ engines }) => engines));
+      const notLoaded = listed.filter((entry) => known.has(entry) && !there.has(entry));
       return {
         source: "variable",
-        types: listed.filter((entry) => known.has(entry)),
+        types: listed.filter((entry) => there.has(entry)),
         unknown: listed.filter((entry) => !known.has(entry)),
+        ...namesOf(packages.filter((pkg) => pkg.missing && isListed(pkg))),
+        ...(notLoaded.length === 0 ? {} : { notLoaded }),
       };
     }
     if (governed) return { source: "governance" };
@@ -128,6 +154,15 @@ export function decideEngines(facts: {
 /** Whether `choice` puts `engine` in use. */
 export function inUse(choice: EngineChoice, engine: string): boolean {
   return !("types" in choice) || choice.types.includes(engine);
+}
+
+/** Whether `choice` wants the package `pkg`, which is not loaded: one of its engines is in use, or would be. */
+export function wantsPackage(
+  choice: EngineChoice,
+  pkg: { readonly name: string; readonly engines: readonly string[] },
+) {
+  if (!("types" in choice)) return true;
+  return choice.missing?.includes(pkg.name) === true || pkg.engines.some((engine) => choice.types.includes(engine));
 }
 
 const CHOICE_KEY = Symbol.for("libredb-studio.engine-choice");

@@ -125,7 +125,7 @@ describe("POST /api/db/disconnect", () => {
     const fileCatalog = () => servingCommittedPackages("provider-postgres");
     const catalog = Object.freeze({
       ...leavingOut(servingCommittedPackages("provider-postgres"), "postgres"),
-      unavailable: new Map([["acmegone", ["PROVIDER_LOAD_FAILED"]]]),
+      unavailable: new Map([["acmegone", { id: "acmegone", codes: ["PROVIDER_LOAD_FAILED"] }]]),
     });
     await withCatalogInPlaceOf(fileCatalog, catalog, async () => {
       const answers: unknown[] = [];

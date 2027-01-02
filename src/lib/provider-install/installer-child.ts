@@ -16,6 +16,9 @@
  *   gone (`ESRCH`) is no error: an installer that ended while a descendant it put in a group of its own still holds its
  *   output. Any other refusal of the kill is raised. A run the deadline ended is answered once the installer exits,
  *   never waiting on output a descendant may hold open; any other run once its output streams close.
+ * - What a run left behind in its group, such as a process a package's top level started in the child admission, is
+ *   killed when the installer has ended (`killLeftBehind`), so a start leaves no process of a package running. One that
+ *   moved into a group of its own is not reached.
  * - A run has ended once its report stands at the path the request names, whole, since the installer renames the finished
  *   file there as the last thing it does. Its process may go on: a runtime waits at its end for a name lookup that still
  *   hangs and for a connection that is still being made, and a start would wait with it. A run still going
@@ -34,6 +37,9 @@
  * catalog 1.1.0 the installer's heap peaked at 76 MiB used and 105 MiB committed and a run took at most 33.0 s, so the
  * heap is bounded at 256 MiB, more than twice the peak. The deadline is 150 s and only ends a run that hangs: the
  * callers give the registry 100 s of it at most (`--registry-seconds`), and an admission that hangs is killed after 30 s.
+ * A start whose store keeps a catalog gives the registry 10 s (`START_REGISTRY_SECONDS`), since every package but one the
+ * store has lost is at hand. Its deadline is the same: what it proves and admits is its own work, and a healthy start of
+ * 87 packages on a tenth of a CPU takes 89 s.
  */
 import { type ChildProcess, type ChildProcessByStdio, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -49,6 +55,9 @@ export const INSTALLER_DEADLINE_MS = 150_000;
 
 /** How long the registry has for all reads of an install, in seconds; the rest of the deadline is the installer's own. */
 export const INSTALL_REGISTRY_SECONDS = 100;
+
+/** The same for a start whose store keeps the packages, in seconds: it asks for what the store has lost alone. */
+export const START_REGISTRY_SECONDS = 10;
 
 /** How often a run is looked at for its report, in milliseconds. */
 const REPORT_LOOK_MS = 100;
@@ -230,6 +239,7 @@ export function runInstallerChild(
     child.on("exit", (code, signal) => {
       exited = { code, signal };
       if (killed) answer(code, signal);
+      else killLeftBehind(child.pid as number, platform, killProcess);
     });
     child.on("close", (code, signal) => {
       answer(code, signal);
@@ -255,6 +265,20 @@ export function killInstaller(
     killProcess(-(child.pid as number), "SIGKILL");
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+  }
+}
+
+/**
+ * Kills what is left of the process group of the installer `pid`, which has just ended; its id is no other group's while
+ * it has a member. No group is the usual answer (`ESRCH`), and Darwin answers `EPERM` for one that holds only ended
+ * processes nobody has read the exit of. Any other refusal is raised. Windows has no group.
+ */
+export function killLeftBehind(pid: number, platform: NodeJS.Platform, killProcess: KillProcess): void {
+  if (platform === "win32") return;
+  try {
+    killProcess(-pid, "SIGKILL");
+  } catch (error) {
+    if (!["ESRCH", "EPERM"].includes((error as NodeJS.ErrnoException).code as string)) throw error;
   }
 }
 

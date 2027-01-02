@@ -15,6 +15,9 @@
  * Arguments, each once, in any order, each as `--flag <value>` or `--flag=<value>`, each an absolute path:
  * `--bundled <directory>`, `--operator <directory>` and `--result <file>`. The result file must not exist: it is
  * created before admission starts, so a path the process cannot create fails before any package code runs.
+ * `--progress-fd 3`, which only the installer that leaves packages out passes (scripts/providers-admit-each.ts), has it
+ * write `at <name>@<version>` and a line feed to that descriptor before each import, and `end` after the last. Each word
+ * is written before the next line of code runs, so a package that ends the process or never yields is the one named last.
  *
  * The result (`AdmissionResult`, schema `libredb.provider-admission/1`) names a lock refused as a whole by its
  * directory, code and rule, and each refused package by its directory, name, version, code and rule; never a sentence,
@@ -42,7 +45,7 @@ import { type BootAdmission, bootAdmission, PROVIDER_IMPORT_DEADLINE_MS } from "
 import type { DecideEngines } from "../src/lib/provider-host/engine-choice";
 
 export const USAGE =
-  "Usage: providers-admit --bundled <absolute directory> --operator <absolute directory> --result <absolute file>";
+  "Usage: providers-admit --bundled <absolute directory> --operator <absolute directory> --result <absolute file> [--progress-fd 3]";
 
 /** The exit code of an admission whose result admits the operator directory. */
 export const ADMITTED_EXIT = 0;
@@ -56,11 +59,17 @@ export const ADMISSION_RESULT_SCHEMA = "libredb.provider-admission/1";
 
 const FLAGS = ["--bundled", "--operator", "--result"] as const;
 
+/** The one descriptor it says its progress on: the first a parent can add to the standard three. */
+const PROGRESS_FD = 3;
+const PROGRESS_FLAG = "--progress-fd";
+
 /** What the arguments name. */
 export interface AdmitArguments {
   readonly bundled: string;
   readonly operator: string;
   readonly result: string;
+  /** Whether it says on descriptor 3 which package it is at. */
+  readonly saysProgress: boolean;
 }
 
 /** The directory a lock or a package came from. */
@@ -87,13 +96,13 @@ export interface AdmissionResult {
 
 /**
  * The three paths the arguments name, or null when they are not each of `FLAGS` exactly once with an absolute value,
- * as `--flag <value>` or `--flag=<value>`.
+ * as `--flag <value>` or `--flag=<value>`, and `--progress-fd` at most once with the value 3.
  */
 export function admitArguments(argv: readonly string[]): AdmitArguments | null {
   const values = new Map<string, string>();
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index] as string;
-    const flag = FLAGS.find((name) => argument === name || argument.startsWith(`${name}=`));
+    const flag = [...FLAGS, PROGRESS_FLAG].find((name) => argument === name || argument.startsWith(`${name}=`));
     if (flag === undefined || values.has(flag)) return null;
     let value: string | undefined;
     if (argument === flag) {
@@ -102,12 +111,13 @@ export function admitArguments(argv: readonly string[]): AdmitArguments | null {
     } else {
       value = argument.slice(flag.length + 1);
     }
-    if (value === undefined || !path.isAbsolute(value)) return null;
+    if (value === undefined) return null;
+    if (flag === PROGRESS_FLAG ? value !== String(PROGRESS_FD) : !path.isAbsolute(value)) return null;
     values.set(flag, value);
   }
   const [bundled, operator, result] = FLAGS.map((flag) => values.get(flag));
   if (bundled === undefined || operator === undefined || result === undefined) return null;
-  return { bundled, operator, result };
+  return { bundled, operator, result, saysProgress: values.has(PROGRESS_FLAG) };
 }
 
 /** The result document of `admission`; see the module's docblock. */
@@ -151,6 +161,9 @@ export async function main(argv: readonly string[]): Promise<number> {
     return USAGE_EXIT;
   }
   const descriptor = fs.openSync(parsed.result, "wx");
+  const say = (word: string) => {
+    if (parsed.saysProgress) fs.writeSync(PROGRESS_FD, `${word}\n`);
+  };
   let written = false;
   try {
     const admission = await bootAdmission(
@@ -159,7 +172,9 @@ export async function main(argv: readonly string[]): Promise<number> {
       STUDIO_GRANT_REGISTER,
       MODULE_MCP_TOOLS,
       operatorEngines,
+      (name, version) => say(`at ${name}@${version}`),
     );
+    say("end");
     const result = admissionResult(admission);
     fs.writeFileSync(descriptor, `${JSON.stringify(result, null, 2)}\n`);
     written = true;

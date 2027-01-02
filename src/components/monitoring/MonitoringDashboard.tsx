@@ -36,18 +36,19 @@ import { StorageTab } from "./tabs/StorageTab";
 import { PoolTab } from "./tabs/PoolTab";
 import { withConnectedMaintenance } from "@/lib/db/types";
 import { entityWords } from "@/lib/db/entity-words";
-import { engineRefusal, servedEngine } from "@/lib/catalog/client-catalog";
+import { type EngineRefusal, engineRefusal, servedEngine } from "@/lib/catalog/client-catalog";
 import { useEngineCatalog } from "@/hooks/use-client-catalog";
 import type { MonitoringPanel } from "@/lib/db/engine-facets/types";
 import { ConnectionTypeLabel } from "@/components/connection-type-label";
 import {
-  savedConnectionNotice,
+  type RefusedConnection,
+  refusedSavedConnection,
   shownConnection,
-  ENGINE_NOT_IN_USE_TITLE,
-  unavailableConnectionNotice,
-  type UnavailableNotice,
+  refusalTitle,
+  sentenceForAdmin,
 } from "@/lib/connection-availability";
-import { useToast } from "@/hooks/use-toast";
+import { EnginesLink } from "@/components/engines-link";
+import { useRefusedPick } from "@/hooks/use-refused-pick";
 
 interface MonitoringDashboardProps {
   isEmbedded?: boolean;
@@ -69,6 +70,18 @@ const TABS: readonly { value: string; panel: MonitoringPanel | null; title: stri
   { value: "storage", panel: "storage", title: "Storage", Icon: HardDrive },
   { value: "pool", panel: null, title: "Pool", Icon: Database },
 ];
+
+/** Why the connection shown cannot be opened, in place of its panels. */
+function RefusedPage({ refusal, isAdmin }: { readonly refusal: EngineRefusal; readonly isAdmin: boolean }) {
+  return (
+    <div className="flex flex-col items-center justify-center flex-1 gap-4 text-muted-foreground">
+      <Database strokeWidth={1.5} className="h-12 w-12" />
+      <h2 className="text-lg font-medium">{refusalTitle(refusal, "Connection Unavailable")}</h2>
+      <p className="max-w-md px-4 text-center text-xs">{isAdmin ? sentenceForAdmin(refusal) : refusal.sentence}</p>
+      {isAdmin && <EnginesLink refusal={refusal} />}
+    </div>
+  );
+}
 
 export function MonitoringDashboard({ isEmbedded = false }: MonitoringDashboardProps) {
   const router = useRouter();
@@ -128,9 +141,9 @@ export function MonitoringDashboard({ isEmbedded = false }: MonitoringDashboardP
   const shownTab = offeredTabs.some(({ value }) => value === activeTab) ? activeTab : offeredTabs[0].value;
   // The saved active connection, when the first list names no provider for its type, is not replaced in silence: the
   // notice is decided once, on the first list, and raised by the effect below (FND-1).
-  const [savedNotice, setSavedNotice] = useState<UnavailableNotice | null | undefined>(undefined);
-  if (savedNotice === undefined && allConns.length > 0)
-    setSavedNotice(savedConnectionNotice(engineCatalog, allConns, savedId));
+  const [savedRefused, setSavedRefused] = useState<RefusedConnection | null | undefined>(undefined);
+  if (savedRefused === undefined && allConns.length > 0)
+    setSavedRefused(refusedSavedConnection(engineCatalog, allConns, savedId));
 
   // Memoize options to prevent infinite re-renders
   const monitoringOptions = useMemo(
@@ -194,12 +207,12 @@ export function MonitoringDashboard({ isEmbedded = false }: MonitoringDashboardP
   const billedComputeNoteId = useId();
   const resumesBilledCompute = metadata?.capabilities.resumesBilledCompute === true;
 
-  const { toast } = useToast();
+  const refusePick = useRefusedPick(isAdmin);
 
   // The id makes a second run of this effect, as React's development mode does, replace the notice instead of adding one.
   useEffect(() => {
-    if (savedNotice) toast({ ...savedNotice, variant: "destructive", id: "saved-connection-unavailable" });
-  }, [savedNotice, toast]);
+    if (savedRefused) refusePick(savedRefused.connection, savedRefused.refusal, "saved-connection-unavailable");
+  }, [savedRefused, refusePick]);
 
   // A pick of a connection whose type names no provider is refused by name and changes
   // nothing, with the notice the editor raises for the same pick (FND-1).
@@ -207,7 +220,7 @@ export function MonitoringDashboard({ isEmbedded = false }: MonitoringDashboardP
     const picked = allConns.find((c) => c.id === connectionId);
     const refusal = picked === undefined ? null : engineRefusal(engineCatalog, picked.type);
     if (picked !== undefined && refusal !== null) {
-      toast({ ...unavailableConnectionNotice(picked, refusal), variant: "destructive" });
+      refusePick(picked, refusal);
       return;
     }
     setChosenId(connectionId);
@@ -349,13 +362,7 @@ export function MonitoringDashboard({ isEmbedded = false }: MonitoringDashboardP
         </div>
       ) : offer === null ? (
         // A selected connection has no offer exactly when its type is refused.
-        <div className="flex flex-col items-center justify-center flex-1 gap-4 text-muted-foreground">
-          <Database strokeWidth={1.5} className="h-12 w-12" />
-          <h2 className="text-lg font-medium">
-            {selectedRefusal?.reason === "not-in-use" ? ENGINE_NOT_IN_USE_TITLE : "Connection Unavailable"}
-          </h2>
-          <p className="text-xs">{selectedRefusal?.sentence}</p>
-        </div>
+        selectedRefusal !== null && <RefusedPage refusal={selectedRefusal} isAdmin={isAdmin} />
       ) : offersNoPanel ? (
         <div className="flex flex-col items-center justify-center flex-1 gap-4 text-muted-foreground">
           <Database strokeWidth={1.5} className="h-12 w-12" />

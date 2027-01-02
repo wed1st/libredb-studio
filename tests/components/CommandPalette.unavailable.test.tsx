@@ -70,8 +70,9 @@ import { unavailableTypeSentence } from "@/lib/db/type-id-sentences";
 import { PACKAGE_ENGINE_ICON } from "@/lib/engine-presentation";
 import type { DatabaseConnection } from "@/lib/types";
 import { renderWithEngineCatalog as render } from "../helpers/engine-catalog";
+import { AWAY, AWAY_SENTENCE, AWAY_TITLE, SOON, SOON_SENTENCE, SOON_TITLE, withAway } from "../helpers/engine-away";
 import { IDLE, IDLE_SENTENCE, IDLE_TITLE, withNotInUse } from "../helpers/engine-not-in-use";
-import { mockToastError } from "../helpers/mock-sonner";
+import { mockToastError, mockToastSuccess } from "../helpers/mock-sonner";
 import { PLANTED_REFUSAL_CODE, plantedClientCatalog } from "../helpers/planted-client-catalog";
 
 const postgres: DatabaseConnection = {
@@ -347,5 +348,39 @@ test("the command palette marks a connection and a saved query of an engine not 
   await waitFor(() =>
     expect(mockToastError).toHaveBeenCalledWith(IDLE_TITLE, { description: `Topics: ${IDLE_SENTENCE}` }),
   );
+  expect(onLoadSavedQuery).not.toHaveBeenCalled();
+});
+
+test("the command palette marks a connection and a saved query whose package is not loaded, or waits, and refuses the query", async () => {
+  mockToastError.mockClear();
+  mockToastSuccess.mockClear();
+  const at = "2026-11-21T10:00:00.000Z";
+  const query = (id: string, name: string, connectionType: string) => ({
+    ...{ id, name, connectionType },
+    ...{ query: "FIND", createdAt: at, updatedAt: at },
+  });
+  localStorage.setItem(
+    "libredb_saved_queries",
+    JSON.stringify([query("a", "Away query", AWAY.id), query("s", "Soon query", SOON.id)]),
+  );
+  const active = { ...postgres, type: "acmeview" } as unknown as DatabaseConnection;
+  const away = { ...postgres, id: "a-1", name: "Events", type: AWAY.id } as unknown as DatabaseConnection;
+  const soon = { ...postgres, id: "s-1", name: "Topics", type: SOON.id } as unknown as DatabaseConnection;
+  const { getByTestId, getByText, onLoadSavedQuery } = renderPalette(undefined, undefined, {
+    connections: [active, away, soon],
+    active,
+    catalog: withAway(plantedClientCatalog(["acmeview"]).client),
+  });
+
+  for (const heading of ["Connections", "Saved Queries"]) {
+    const group = within(getByTestId(`command-group-${heading}`));
+    expect(group.getByTitle(AWAY_SENTENCE).textContent).toBe(`Not loaded: ${AWAY_SENTENCE}`);
+    expect(group.getByTitle(SOON_SENTENCE).textContent).toBe(`After restart: ${SOON_SENTENCE}`);
+  }
+  fireEvent.click(getByText("Soon query"));
+  await waitFor(() =>
+    expect(mockToastSuccess).toHaveBeenCalledWith(SOON_TITLE, { description: `Soon query: ${SOON_SENTENCE}` }),
+  );
+  expect(mockToastError).not.toHaveBeenCalled();
   expect(onLoadSavedQuery).not.toHaveBeenCalled();
 });

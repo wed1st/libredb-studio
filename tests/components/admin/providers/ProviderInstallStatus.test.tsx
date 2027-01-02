@@ -9,11 +9,12 @@ import { afterEach, describe, expect, mock, test } from "bun:test";
 import { cleanup, fireEvent, render } from "@testing-library/react";
 import React from "react";
 import { ProviderInstallStatus } from "@/components/admin/providers/ProviderInstallStatus";
+import type { InstallStatus } from "@/lib/provider-install/screen";
 import { INSTALL_UNAVAILABLE_SENTENCES } from "@/lib/provider-install/screen-sentences";
 import { DIGEST_ONE, DIGEST_TWO, version } from "../../../helpers/provider-install-screen-ui";
 
 /** A desired set that names a package, none of which Studio ships. */
-const NOTHING_MORE = { desiredIsEmpty: false, bundledInSet: [] } as const;
+const NOTHING_MORE = { desiredIsEmpty: false, bundledInSet: [], notLoaded: [] } as const;
 
 afterEach(() => {
   cleanup();
@@ -24,7 +25,7 @@ describe("ProviderInstallStatus", () => {
     for (const reason of ["install-governance", "install-local-storage", "install-switch-off"] as const) {
       const { container, queryByRole } = render(
         <ProviderInstallStatus
-          install={{ mode: "off", unavailable: reason }}
+          install={{ mode: "off", unavailable: reason, notLoaded: [] }}
           revertTarget={null}
           busy={false}
           onRevert={() => {}}
@@ -95,6 +96,7 @@ describe("ProviderInstallStatus", () => {
             failure: null,
             desiredIsEmpty: true,
             bundledInSet: [],
+            notLoaded: [],
           }}
           revertTarget={null}
           busy={false}
@@ -133,6 +135,7 @@ describe("ProviderInstallStatus", () => {
       served: { version: 2, digest: DIGEST_TWO },
       failure: null,
       desiredIsEmpty: false,
+      notLoaded: [],
       bundledInSet: [
         {
           name: "@libredb/provider-acme",
@@ -165,7 +168,7 @@ describe("ProviderInstallStatus", () => {
     const failure = { failedDigest: DIGEST_TWO, refusals: [] };
     rerender(<ProviderInstallStatus install={{ ...install, served: null, failure }} {...props} />);
     expect(noticeParagraphs()).toEqual(paragraphs);
-    rerender(<ProviderInstallStatus install={{ ...install, bundledInSet: [] }} {...props} />);
+    rerender(<ProviderInstallStatus install={{ ...install, bundledInSet: [], notLoaded: [] }} {...props} />);
     expect(queryByRole("region")).toBeNull();
   });
 
@@ -233,5 +236,63 @@ describe("ProviderInstallStatus", () => {
       />,
     );
     expect(getByRole("button", { name: "Revert to version 1" }).hasAttribute("disabled")).toBe(true);
+  });
+
+  describe("packages that were not loaded", () => {
+    const notLoaded = [
+      {
+        name: "@acme/one",
+        version: "1.0.0",
+        kind: "kept-gone",
+        why: "This server keeps no copy of it.",
+        helps: "Restart Studio when it answers again.",
+        rule: "install-kept-gone",
+        sentence: "No copy of it.",
+      },
+      {
+        name: "@acme/two",
+        version: "2.0.0",
+        kind: "refused",
+        why: "This Studio does not accept it.",
+        helps: "Install another version, or remove it.",
+        rule: "install-native",
+        sentence: "It holds a native file.",
+      },
+    ] as const;
+    const show = (install: InstallStatus) =>
+      render(<ProviderInstallStatus install={install} revertTarget={null} busy={false} onRevert={() => {}} />);
+    const store = { mode: "store", desired: version(2), failure: null, ...NOTHING_MORE } as const;
+    const served = { version: 2, digest: DIGEST_TWO };
+
+    test("are counted, each with why and what helps, and the others serve", () => {
+      const { getByRole, getAllByRole, container } = show({ ...store, served, notLoaded });
+      expect(getByRole("alert").textContent).toStartWith("2 provider packages were not loaded when Studio started.");
+      expect(getAllByRole("listitem").map((item) => item.textContent)).toEqual([
+        "@acme/one 1.0.0: This server keeps no copy of it.Restart Studio when it answers again.",
+        "@acme/two 2.0.0: This Studio does not accept it.Install another version, or remove it.",
+      ]);
+      expect(container.textContent).toContain("This replica serves version 2.");
+      expect(container.textContent).not.toContain("serves the bundled packages alone");
+      cleanup();
+      const one = show({ ...store, served, notLoaded: notLoaded.slice(0, 1) });
+      expect(one.getByRole("alert").textContent).toStartWith("1 provider package was not loaded when Studio started.");
+    });
+
+    test("are named in an operator's directory too, and beside a version that cannot be read", () => {
+      const off = show({ mode: "off", unavailable: "install-switch-off", notLoaded });
+      expect(off.container.textContent).toStartWith(INSTALL_UNAVAILABLE_SENTENCES["install-switch-off"]);
+      expect(off.getByRole("alert").textContent).toStartWith("2 provider packages were not loaded");
+      cleanup();
+      const unreadable = show({ ...store, desired: null, unreadable: 3, served: null, notLoaded });
+      expect(unreadable.getByRole("alert").textContent).toStartWith("2 provider packages were not loaded");
+    });
+
+    test("where none could be installed they are named in the one alert, which says what happened", () => {
+      const failure = { failedDigest: DIGEST_TWO, refusals: [] };
+      const { getAllByRole } = show({ ...store, served: null, failure, notLoaded });
+      const alerts = getAllByRole("alert");
+      expect(alerts).toHaveLength(1);
+      expect(alerts[0]!.textContent).toContain("Not loaded: @acme/one 1.0.0, @acme/two 2.0.0.");
+    });
   });
 });

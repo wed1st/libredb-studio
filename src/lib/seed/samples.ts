@@ -357,6 +357,9 @@ export function unavailableSentence(reason: SampleUnavailableReason, code?: stri
     case "target-lost":
       return `The server can no longer find or check this sample's file${withCode(code)}. The server log names the path.`;
     case "provider-refused":
+      if (code === "not-loaded") {
+        return "This sample's provider package was not loaded when the server started, so the sample is not offered. Admin, Engines says why.";
+      }
       return `This sample's provider package was refused when the server started${withCode(code)}, so the sample is not offered. The server log names the package and the reason.`;
   }
 }

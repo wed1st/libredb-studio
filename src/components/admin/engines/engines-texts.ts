@@ -222,7 +222,7 @@ export interface TonedText {
 
 /**
  * What is wrong with the list of `LIBREDB_ENABLED_PROVIDERS`: entries no package of this server names, and named engines
- * whose package was refused. Where no engine is left that can be opened, the one line that says so.
+ * whose package was not loaded. Where no engine is left that can be opened, the one line that says so.
  */
 export function variableTexts(answer: EnginesAnswer): TonedText[] {
   const { access, rows, unknownNames, refusedNames } = answer;
@@ -233,7 +233,7 @@ export function variableTexts(answer: EnginesAnswer): TonedText[] {
   if (used === 0) {
     if (refused !== "") {
       const absent = entries === "" ? "" : ` Not on this server: ${entries}.`;
-      const text = `LIBREDB_ENABLED_PROVIDERS names no engine that can be opened. Refused at start: ${refused}.${absent}`;
+      const text = `LIBREDB_ENABLED_PROVIDERS names no engine that can be opened. Not loaded at start: ${refused}.${absent}`;
       return [{ tone: "danger", text }];
     }
     const text =
@@ -248,7 +248,7 @@ export function variableTexts(answer: EnginesAnswer): TonedText[] {
     ...(entries === ""
       ? []
       : [`LIBREDB_ENABLED_PROVIDERS names ${named} this server does not have: ${entries}. ${others}`]),
-    ...(refused === "" ? [] : [`Refused at start: ${refused}.`]),
+    ...(refused === "" ? [] : [`Not loaded at start: ${refused}.`]),
   ].map((text) => ({ tone: "warning", text }));
 }
 
@@ -286,6 +286,15 @@ function countedAt(row: EngineRow, rows: readonly EngineRow[]): readonly EngineO
   return row.engines.filter(({ id }) => !usable.has(id));
 }
 
+/** What became of the package of a row, or what the restart does to it, or nothing where it is as it was chosen. */
+function stateTexts({ state, leaves, next }: EngineRow): string[] {
+  if (state === "refused") return ["cannot be used, see Provider packages below"];
+  if (state === "not-loaded") return ["not loaded, see Provider packages below"];
+  if (state === "waiting") return ["waits for the restart"];
+  if (leaves) return ["goes at the restart"];
+  return next === null ? [] : [`version ${next} after the restart`];
+}
+
 /** What stands beside the names of a row, in the order a person asks: who needs it, what it is, why it cannot be used. */
 export function rowTexts(answer: EnginesAnswer, row: EngineRow, counts: ReadonlyMap<string, number>): string[] {
   const needed = new Set(countedAt(row, answer.rows).map(({ id }) => id));
@@ -295,7 +304,7 @@ export function rowTexts(answer: EnginesAnswer, row: EngineRow, counts: Readonly
     ...(count > 0 ? [connectionsText(count)] : row.samples && needed.size > 0 ? ["sample"] : []),
     ...(answer.saved !== null && isNewRow(row) ? ["new"] : []),
     ...(row.origin === "operator" ? ["not shipped with Studio"] : []),
-    ...(canBeUsed(row) ? [] : ["cannot be used, see Provider packages below"]),
+    ...stateTexts(row),
     ...(isPartly ? row.engines.filter(({ inUse }) => !inUse).map(({ name }) => `${name} is not in use`) : []),
   ];
 }

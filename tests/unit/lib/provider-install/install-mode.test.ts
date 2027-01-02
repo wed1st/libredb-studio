@@ -5,6 +5,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
   dataPersistenceSetting,
+  installsFromStore,
   providerInstallSetting,
   providerInstallVariables,
 } from "@/lib/provider-install/install-mode";
@@ -50,6 +51,17 @@ describe("LIBREDB_PROVIDER_INSTALL", () => {
     for (const value of ["true", "on", "1", "values", "stores", " store x"]) {
       process.env.LIBREDB_PROVIDER_INSTALL = value;
       expect(providerInstallSetting()).toEqual({ invalid: value });
+    }
+  });
+
+  test("a start installs from the store only where it is store", () => {
+    for (const [value, installs] of [
+      [" Store ", true],
+      ["off", false],
+      ["true", false],
+    ] as const) {
+      process.env.LIBREDB_PROVIDER_INSTALL = value;
+      expect(installsFromStore()).toBe(installs);
     }
   });
 });

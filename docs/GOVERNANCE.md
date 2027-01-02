@@ -354,7 +354,7 @@ So the connection behind `GOVERNANCE_POSTGRES_URL` must reach the primary, direc
 { "status": "ok", "contract": { "supported": [1], "active": 1 } }
 ```
 
-- `status` is `ready` only when governance is off.
+- `status` is `ready` only when governance is off, or `degraded` there while an installed provider package of an engine in use is not loaded, the set as a whole could not be installed, or the file that names the packages an install left out cannot be read ([PROVIDER_HOST.md](PROVIDER_HOST.md#installing-from-the-admin-screen)).
   In governance mode it is `ok`, `degraded`, `loading`, `misconfigured` or `incompatible`.
 - `contract.supported` lists the versions Studio supports, and `contract.active` is the version it negotiated, or null.
 - `detail` is present when there is something to name, in Studio's own words only: the contract object with its SQLSTATE, such as `bridge.connections_v1: 42501`, the variable `GOVERNANCE_PRIVATE_KEYS_FILE` for a keyring that does not load, or both version sets.

@@ -20,7 +20,17 @@ import {
   packageOnServer,
   PAIR,
 } from "../../helpers/engines-page";
-import { auditLines, choiceVersion, FakeProviderSetStore, setVersion } from "../../helpers/provider-install-screen";
+import { changeAtRestart, isTicked } from "@/components/admin/engines/engines-model";
+import { keptCatalogRow, keptRow, pinOf } from "../../helpers/kept-packages";
+import {
+  ACME,
+  auditLines,
+  choiceVersion,
+  FakeProviderSetStore,
+  KAFKA,
+  REDIS,
+  setVersion,
+} from "../../helpers/provider-install-screen";
 
 const harness = mockEnginesRoute();
 const { GET } = await import("@/app/api/admin/engines/route");
@@ -140,14 +150,20 @@ describe("GET /api/admin/engines: what decides the engines", () => {
       if (source !== undefined) process.env.GOVERNANCE_SOURCE = source;
       store.versions.push(choiceVersion(4, entries("@x/other")));
       harness.deps = enginesDependencies(store, {
-        choice: () => ({ source: "variable", types: ["alone", "other"], unknown: ["typo"] }),
+        choice: () => ({
+          source: "variable",
+          types: ["alone", "other"],
+          unknown: ["typo"],
+          missing: ["@x/lost"],
+          notLoaded: ["lost"],
+        }),
         served: () => engineNames(["alone"]),
       });
       expect(await answer()).toMatchObject({
         access: { writable: false, reason: "variable", savesWithout },
         running: { source: "variable", version: null },
         unknownNames: ["typo"],
-        refusedNames: ["other"],
+        refusedNames: ["other", "lost"],
         saved: { version: 4 },
         copies: [],
       });
@@ -197,6 +213,131 @@ describe("GET /api/admin/engines: what decides the engines", () => {
       copies: [{ name: "studio-0", waits: true, problem: "store" }],
       generatedSecrets: "JWT_SECRET was generated.",
     });
+  });
+});
+
+describe("GET /api/admin/engines: installed packages before the restart", () => {
+  const redis = pinOf(REDIS, "0.1.4");
+  const pins = [pinOf(ACME, "2.0.0"), redis];
+  const rowOf = (body: EnginesAnswer, name: string) => body.rows.find((row) => row.package === name);
+  const installs = { installsFromStore: () => true };
+
+  test("one that was installed waits, by the names of its engines, and is not missing", async () => {
+    store.versions.push(choiceVersion(1, entries("@x/alone", "@acme/own")));
+    store.versions.push(
+      choiceVersion(
+        2,
+        [...entries("@x/alone"), { package: REDIS, inUse: true }, { package: ACME, inUse: false }],
+        pins,
+      ),
+    );
+    await store.keepPackages([keptCatalogRow("1.3.0"), keptRow(REDIS, "0.1.4"), keptRow(ACME, "2.0.0")]);
+    harness.deps = enginesDependencies(store, { ...installs, choice: () => stored(1, ["alone", "own"]) });
+    const body = await answer();
+    expect(body.absent).toEqual([]);
+    expect(rowOf(body, REDIS)).toEqual({
+      package: REDIS,
+      engines: [{ id: "redis", name: "REDIS", products: ["redis server", "redis cloud"], inUse: false }],
+      origin: "operator",
+      state: "waiting",
+      saved: true,
+      proposed: true,
+      samples: false,
+      leaves: false,
+      next: null,
+    });
+    expect(rowOf(body, ACME)).toMatchObject({ state: "waiting", saved: false });
+    expect(changeAtRestart(body).comes).toEqual(["redis"]);
+  });
+
+  test("one that was removed goes at the restart: no tick, and the change is said", async () => {
+    store.versions.push(choiceVersion(1, entries("@x/alone", "@acme/own"), [pinOf("@acme/own", "1.0.0")]));
+    store.versions.push(choiceVersion(2, [{ package: "@x/alone", inUse: true }]));
+    harness.deps = enginesDependencies(store, {
+      ...installs,
+      choice: () => stored(1, ["alone", "own"]),
+      packageStates: () => [ALONE, OWN],
+      served: () => engineNames(["alone", "own"]),
+    });
+    const body = await answer();
+    const own = rowOf(body, "@acme/own");
+    expect(own).toMatchObject({ saved: null, state: "admitted" });
+    expect(isTicked(body, {}, own as NonNullable<typeof own>)).toBe(false);
+    expect(own?.leaves).toBe(true);
+    expect(changeAtRestart(body)).toEqual({ comes: [], goes: ["own"] });
+    expect(body.copies).toMatchObject([{ name: "studio-0", waits: true }]);
+  });
+
+  const all = [...entries("@x/alone"), { package: REDIS, inUse: true }];
+
+  test("one the last start could not install is not loaded, and waits for nothing", async () => {
+    store.versions.push(choiceVersion(1, all, [redis]));
+    harness.deps = enginesDependencies(store, {
+      ...installs,
+      notLoaded: () => [
+        {
+          name: REDIS,
+          version: "0.1.4",
+          engines: [{ id: "redis", name: "Redis", products: ["valkey"] }],
+          kind: "kept-damaged",
+          rule: "install-kept-damaged",
+          sentence: "Its archive is damaged.",
+          about: {},
+        },
+      ],
+      choice: () => stored(1, ["alone"]),
+      served: () => engineNames(["alone"]),
+      unused: () => engineNames(["left", "right", "other", "own"]),
+      packageStates: () => [ALONE, { ...OTHER, state: "not-in-use" }, { ...PAIR, state: "not-in-use" }],
+    });
+    const body = await answer();
+    expect(body.absent).toEqual([]);
+    expect(rowOf(body, REDIS)).toMatchObject({
+      state: "not-loaded",
+      saved: true,
+      engines: [{ id: "redis", name: "Redis", products: ["valkey"], inUse: false }],
+    });
+    expect(body.copies).toMatchObject([{ waits: false, problem: "packages" }]);
+    // Another version than the one tried: the next start brings it.
+    store.versions.push(choiceVersion(2, all, [pinOf(REDIS, "0.1.5")]));
+    expect(rowOf(await answer(), REDIS)).toMatchObject({ state: "waiting" });
+  });
+
+  test("one of a version this process could not read waits, since nothing tried it", async () => {
+    store.versions.push(choiceVersion(1, all, [redis]));
+    await store.keepPackages([keptRow(REDIS, "0.1.4")]);
+    harness.deps = enginesDependencies(store, { ...installs, installFailed: () => true });
+    expect(rowOf(await answer(), REDIS)).toMatchObject({ state: "waiting" });
+  });
+
+  test("another version of a package says which, and one nobody kept goes by its published engines or its own name", async () => {
+    const unpublished = "@libredb/provider-zzz";
+    const wanted = [pinOf(KAFKA, "1.0.0"), redis, pinOf(unpublished, "1.0.0")];
+    const all = wanted.map(({ name }) => ({ package: name, inUse: true }));
+    store.versions.push(choiceVersion(1, all, wanted));
+    const running = packageOnServer(REDIS, ["redis"], { directory: "operator", version: "0.1.3" });
+    harness.deps = enginesDependencies(store, { ...installs, packageStates: () => [ALONE, running] });
+    const body = await answer();
+    expect(rowOf(body, REDIS)).toMatchObject({ next: "0.1.4", leaves: false, state: "admitted" });
+    expect(rowOf(body, KAFKA)?.engines).toEqual([{ id: "kafka", name: "kafka", products: [], inUse: false }]);
+    expect(rowOf(body, unpublished)?.engines).toEqual([
+      { id: unpublished, name: unpublished, products: [], inUse: false },
+    ]);
+  });
+
+  test("a choice with a package nobody installs names its engines where they are known", async () => {
+    const gone = [KAFKA, "@z/gone"].map((name) => ({ package: name, inUse: true }));
+    store.versions.push(choiceVersion(1, [...entries("@x/alone"), ...gone]));
+    harness.deps = enginesDependencies(store, installs);
+    expect((await answer()).absent).toEqual(["kafka", "@z/gone"]);
+  });
+
+  test("where the store installs nothing, a package it names is not on this server and none leaves", async () => {
+    store.versions.push(choiceVersion(1, [...entries("@x/alone"), { package: REDIS, inUse: true }], [redis]));
+    const body = await answer();
+    expect(body.absent).toEqual(["redis"]);
+    expect(rowOf(body, REDIS)).toBeUndefined();
+    expect(rowOf(body, "@acme/own")?.leaves).toBe(false);
   });
 });
 

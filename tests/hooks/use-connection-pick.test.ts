@@ -3,7 +3,8 @@
  * asks the server what can be done for the engine and says that in one notice; everybody else gets the notice they had.
  */
 import "../setup-dom";
-import { mockToastError } from "../helpers/mock-sonner";
+import { mockRouterPush } from "../helpers/mock-navigation";
+import { mockToastError, mockToastSuccess } from "../helpers/mock-sonner";
 
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 import { waitFor } from "@testing-library/react";
@@ -11,12 +12,13 @@ import { useConnectionPick } from "@/hooks/use-connection-pick";
 import type { EnginesAnswer } from "@/lib/provider-install/engines-answer-types";
 import type { DatabaseConnection } from "@/lib/types";
 import { renderHookWithEngineCatalog } from "../helpers/engine-catalog";
+import { AWAY, AWAY_FACT, AWAY_TITLE, SOON, SOON_SENTENCE, SOON_TITLE, withAway } from "../helpers/engine-away";
 import { IDLE, IDLE_SENTENCE, IDLE_TITLE, withNotInUse } from "../helpers/engine-not-in-use";
 import { engineOfRow, engineRow, enginesAnswer, savedVersion, unusedRow } from "../helpers/engines-page-ui";
 import { plantedClientCatalog } from "../helpers/planted-client-catalog";
 import { jsonResponse } from "../helpers/provider-install-screen-ui";
 
-const CATALOG = withNotInUse(plantedClientCatalog(["acmeview"]).client);
+const CATALOG = withAway(withNotInUse(plantedClientCatalog(["acmeview"]).client));
 const connection = (type: string, name = "Events") =>
   ({ id: "c", name, type, createdAt: new Date(0) }) as DatabaseConnection;
 const FACT = "Acme Idle is on this server and not in use.";
@@ -33,7 +35,7 @@ const select = mock<(picked: DatabaseConnection) => boolean>(() => true);
 const onAddEngine = mock((_name: string) => {});
 
 beforeEach(() => {
-  for (const each of [asked, select, onAddEngine, mockToastError]) each.mockClear();
+  for (const each of [asked, select, onAddEngine, mockToastError, mockToastSuccess, mockRouterPush]) each.mockClear();
   globalThis.fetch = asked as unknown as typeof fetch;
 });
 afterEach(() => {
@@ -79,6 +81,32 @@ describe("whose pick goes the way it did", () => {
     expect(pick("acmefoo")).toBe(true);
     expect(select.mock.calls).toEqual([[connection(IDLE.id)], [connection("acmeview")], [connection("acmefoo")]]);
     expect(asked).not.toHaveBeenCalled();
+    expect(mockToastError).not.toHaveBeenCalled();
+  });
+});
+
+describe("a pick of an engine whose package is installed and not loaded", () => {
+  const press = (notice: Notice) => notice.action?.onClick({ currentTarget: document.createElement("button") });
+
+  test("leads an administrator to the reason, or to what waits, without asking the server", () => {
+    expect([pick(AWAY.id), pick(SOON.id)]).toEqual([false, false]);
+    const [[title, notice]] = notices() as [[string, Notice]];
+    expect([title, notice.description, notice.action?.label]).toEqual([AWAY_TITLE, `Events: ${AWAY_FACT}`, "See why"]);
+    const [[soon, plain]] = mockToastSuccess.mock.calls as unknown as [[string, Notice]];
+    expect([soon, plain.description, plain.action?.label]).toEqual([
+      SOON_TITLE,
+      `Events: ${SOON_SENTENCE}`,
+      "Open Engines",
+    ]);
+    press(notice);
+    press(plain);
+    expect(mockRouterPush.mock.calls as unknown[][]).toEqual([["/admin/providers"], ["/admin/providers"]]);
+    expect(select).not.toHaveBeenCalled();
+    expect(asked).not.toHaveBeenCalled();
+  });
+
+  test("goes the way it did for anybody else", () => {
+    expect([pick(AWAY.id, { isAdmin: false }), pick(SOON.id, { isAdmin: false })]).toEqual([true, true]);
     expect(mockToastError).not.toHaveBeenCalled();
   });
 });

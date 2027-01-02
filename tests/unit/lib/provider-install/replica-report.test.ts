@@ -20,6 +20,7 @@ import {
   type ReplicaReportDependencies,
   startProviderReplicaReports,
 } from "@/lib/provider-install/replica-report";
+import type { NotLoaded } from "@/lib/provider-host/not-loaded";
 import { resetShutdownHooks, runShutdownHooks } from "@/lib/shutdown";
 import type { StoredReplica } from "@/lib/storage/types";
 
@@ -72,6 +73,11 @@ function harness(failing = { on: false }, pruned = 2) {
         prunes.push(seenBefore);
         return pruned;
       },
+      async readDesiredProviderSet() {
+        calls.push("newest");
+        return null;
+      },
+      readKeptPackages: async () => [],
     }),
     hostname: () => "studio-7d9f-abcde",
     now: () => new Date(clock),
@@ -95,13 +101,20 @@ const rowOf = (
   replica: string,
   seenAt: string,
   choice: EngineChoice | null = null,
-) => replicaRow({ outcome, choice, bootedAt: BOOTED }, replica, seenAt);
+  notLoaded: readonly NotLoaded[] = [],
+) => replicaRow({ outcome, choice, bootedAt: BOOTED, notLoaded }, replica, seenAt);
 
 describe("the row", () => {
   test("serving a set: its version and digest, no detail", () => {
     const outcome: ProviderInstallOutcome = {
       bootedAt: BOOTED,
-      served: { version: 3, digest: DIGEST, directory: "/i/set-a" },
+      served: {
+        version: 3,
+        digest: DIGEST,
+        directory: "/i/set-a",
+        packages: [],
+        missing: { packages: [], problem: null },
+      },
       applied: { version: 3, digest: DIGEST },
       failure: null,
     };
@@ -118,7 +131,11 @@ describe("the row", () => {
 
   test("install-failed: no set served, and the detail names the failed digest, each rule and sentence, and the bundled packages served", () => {
     const failure = { failedDigest: DIGEST, refusals: [{ rule: "install-timeout", sentence: "late" }] };
-    const row = rowOf({ bootedAt: BOOTED, served: null, applied: null, failure }, "h", BOOTED);
+    const row = rowOf(
+      { bootedAt: BOOTED, served: null, applied: null, failure: { ...failure, missing: [] } },
+      "h",
+      BOOTED,
+    );
     expect([row.state, row.runningVersion, row.runningDigest]).toEqual(["install-failed", null, null]);
     expect(JSON.parse(row.detail as string)).toEqual({
       failedDigest: DIGEST,
@@ -180,9 +197,90 @@ describe("the row of a server that runs no installer", () => {
       expect(read.bootedAt).toBe(outcome.bootedAt);
     }
     const failure = { failedDigest: DIGEST, refusals: [{ rule: "install-timeout", sentence: "late" }] };
-    const failed = rowOf({ bootedAt: BOOTED, served: null, applied: null, failure }, "h", BOOTED, STORED);
+    const failed = rowOf(
+      { bootedAt: BOOTED, served: null, applied: null, failure: { ...failure, missing: [] } },
+      "h",
+      BOOTED,
+      STORED,
+    );
     expect([failed.runningVersion, failed.runningDigest, failed.state]).toEqual([null, null, "install-failed"]);
     expect(replicaFailure(failed)).toEqual(failure);
+  });
+});
+
+/** `replicaFailure` as Studio 2.8.0 has it, whose copy reads this one's rows from the same store. */
+function olderReplicaFailure(row: Pick<StoredReplica, "replica" | "state" | "detail">) {
+  const isObject = (value: unknown): value is Record<string, unknown> =>
+    typeof value === "object" && value !== null && !Array.isArray(value);
+  const isRefusalLine = (value: unknown) =>
+    isObject(value) &&
+    Object.keys(value).sort().join() === "rule,sentence" &&
+    typeof value.rule === "string" &&
+    typeof value.sentence === "string";
+  if ((row.state === "serving" || row.state === "stopped") && row.detail === null) return null;
+  const detail: unknown = row.state === "install-failed" && row.detail !== null ? JSON.parse(row.detail) : null;
+  if (
+    !isObject(detail) ||
+    Object.keys(detail).sort().join() !== "failedDigest,refusals,serving" ||
+    detail.serving !== "bundled" ||
+    !(detail.failedDigest === null || typeof detail.failedDigest === "string") ||
+    !Array.isArray(detail.refusals) ||
+    !detail.refusals.every(isRefusalLine)
+  ) {
+    throw new Error("no failed install");
+  }
+  return { failedDigest: detail.failedDigest, refusals: detail.refusals };
+}
+
+describe("the row of a process that did not load each installed package", () => {
+  const about = {};
+  const notLoaded: readonly NotLoaded[] = [
+    {
+      name: "@acme/one",
+      version: "1.0.0",
+      engines: [],
+      kind: "kept-gone",
+      rule: "install-kept-gone",
+      sentence: "gone",
+      about,
+    },
+    {
+      name: "@acme/two",
+      version: "2.0.0",
+      engines: [],
+      kind: "refused",
+      rule: "PROVIDER_LOAD_FAILED",
+      sentence: "threw",
+      about,
+    },
+  ];
+  const refusals = [
+    { rule: "install-kept-gone", sentence: "@acme/one 1.0.0: gone" },
+    { rule: "PROVIDER_LOAD_FAILED", sentence: "@acme/two 2.0.0: threw" },
+  ];
+  const applied = { version: 3, digest: DIGEST };
+  const served = { ...applied, directory: "/i", packages: [], missing: { packages: [], problem: null } };
+
+  test("is install-failed with the version it follows and a refusal for each package, and an older copy reads it", () => {
+    const row = rowOf({ bootedAt: BOOTED, served, applied, failure: null }, "h", BOOTED, null, notLoaded);
+    expect([row.runningVersion, row.runningDigest, row.state]).toEqual([3, DIGEST, "install-failed"]);
+    expect(replicaFailure(row)).toEqual({ failedDigest: DIGEST, refusals });
+    expect(olderReplicaFailure(row)).toEqual({ failedDigest: DIGEST, refusals });
+    const chosen = rowOf(
+      null,
+      "h",
+      BOOTED,
+      { source: "stored", version: 6, digest: DIGEST, types: [], newEngines: [], absent: [] },
+      notLoaded,
+    );
+    expect([chosen.runningVersion, replicaFailure(chosen)?.refusals]).toEqual([6, refusals]);
+  });
+
+  test("says nothing of them where the install failed as a whole, and where the process follows no version", () => {
+    const failure = { failedDigest: DIGEST, refusals: [{ rule: "install-timeout", sentence: "late" }], missing: [] };
+    const failed = rowOf({ bootedAt: BOOTED, served: null, applied: null, failure }, "h", BOOTED, null, notLoaded);
+    expect([failed.runningVersion, replicaFailure(failed)?.refusals]).toEqual([null, failure.refusals]);
+    expect(rowOf(null, "h", BOOTED, { source: "none" }, notLoaded).state).toBe("serving");
   });
 });
 
@@ -190,11 +288,13 @@ describe("the row's failure, read back", () => {
   const failure = { failedDigest: DIGEST, refusals: [{ rule: "install-timeout", sentence: "late" }] };
 
   test("reads back what the writer wrote: the failure of an install-failed row, null for a serving one", () => {
-    expect(replicaFailure(rowOf({ bootedAt: BOOTED, served: null, applied: null, failure }, "h", BOOTED))).toEqual(
-      failure,
-    );
+    expect(
+      replicaFailure(
+        rowOf({ bootedAt: BOOTED, served: null, applied: null, failure: { ...failure, missing: [] } }, "h", BOOTED),
+      ),
+    ).toEqual(failure);
     const unread = rowOf(
-      { bootedAt: BOOTED, served: null, applied: null, failure: { failedDigest: null, refusals: [] } },
+      { bootedAt: BOOTED, served: null, applied: null, failure: { failedDigest: null, refusals: [], missing: [] } },
       "h",
       BOOTED,
     );
@@ -205,7 +305,11 @@ describe("the row's failure, read back", () => {
   });
 
   test("a row whose state and detail disagree, or whose detail is not the writer's form, is raised naming the replica", () => {
-    const row = rowOf({ bootedAt: BOOTED, served: null, applied: null, failure }, "studio-0", BOOTED);
+    const row = rowOf(
+      { bootedAt: BOOTED, served: null, applied: null, failure: { ...failure, missing: [] } },
+      "studio-0",
+      BOOTED,
+    );
     const refused = [
       { ...row, detail: null },
       { ...row, state: "serving" as const },
@@ -272,7 +376,12 @@ describe("the reports", () => {
       // The installer asked the same store, where the variable decides the engines.
       () => {
         recordEngineChoice({ source: "variable", types: ["acmeone"], unknown: [] });
-        recordProviderInstallOutcome({ bootedAt: BOOTED, served: null, applied: null, failure });
+        recordProviderInstallOutcome({
+          bootedAt: BOOTED,
+          served: null,
+          applied: null,
+          failure: { ...failure, missing: [] },
+        });
       },
     ];
     for (const record of starts) {
@@ -319,7 +428,7 @@ describe("the reports", () => {
   test("behind the start the row is written, rows unseen for 24 hours are pruned, and a timer of 60 s rewrites it with a new seenAt, read afresh", async () => {
     recordProviderInstallOutcome({
       bootedAt: BOOTED,
-      served: { version: 1, digest: DIGEST, directory: "/x" },
+      served: { version: 1, digest: DIGEST, directory: "/x", packages: [], missing: { packages: [], problem: null } },
       applied: { version: 1, digest: DIGEST },
       failure: null,
     });
@@ -337,7 +446,7 @@ describe("the reports", () => {
       bootedAt: BOOTED,
       served: null,
       applied: null,
-      failure: { failedDigest: DIGEST, refusals: [] },
+      failure: { failedDigest: DIGEST, refusals: [], missing: [] },
     });
     h.advance(60_000);
     await h.timer.tick?.();
@@ -390,7 +499,7 @@ describe("the reports", () => {
   test("the shutdown hooks stop the timer and mark the row stopped, keeping what it ran, seen at the shutdown", async () => {
     recordProviderInstallOutcome({
       bootedAt: BOOTED,
-      served: { version: 2, digest: DIGEST, directory: "/x" },
+      served: { version: 2, digest: DIGEST, directory: "/x", packages: [], missing: { packages: [], problem: null } },
       applied: { version: 2, digest: DIGEST },
       failure: null,
     });
@@ -420,7 +529,7 @@ describe("the reports", () => {
       bootedAt: BOOTED,
       served: null,
       applied: null,
-      failure: { failedDigest: DIGEST, refusals: [{ rule: "install-timeout", sentence: "late" }] },
+      failure: { failedDigest: DIGEST, refusals: [{ rule: "install-timeout", sentence: "late" }], missing: [] },
     });
     const h = harness();
     startProviderReplicaReports(h.deps);

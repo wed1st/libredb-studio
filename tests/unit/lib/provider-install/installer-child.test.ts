@@ -15,6 +15,7 @@ import {
   type InstallerChildRun,
   installerEnvironment,
   killInstaller,
+  killLeftBehind,
   runInstallerChild,
 } from "@/lib/provider-install/installer-child";
 import { logger } from "@/lib/logger";
@@ -269,6 +270,27 @@ describe("a run", () => {
     }
   });
 
+  // Windows has no process group, so what an installer leaves behind there is not known.
+  test.skipIf(process.platform === "win32")(
+    "a process a run left behind in its group ends with the run, which keeps its exit code",
+    async () => {
+      const pidFile = path.join(scratch, "left-grandchild.pid");
+      try {
+        const run = await runInstallerChild(
+          { installer: STUB, command: "install", args: ["leave", pidFile], report: NO_REPORT, env: {} },
+          { deadlineMs: 30_000 },
+        );
+        expect([run.code, run.signal, run.timedOut, run.cancelled]).toEqual([0, null, false, false]);
+        const grandchild = Number(fs.readFileSync(pidFile, "utf8"));
+        const deadline = Date.now() + 2000;
+        while (running(grandchild) && Date.now() < deadline) await Bun.sleep(20);
+        expect(running(grandchild)).toBe(false);
+      } finally {
+        await endHang(pidFile);
+      }
+    },
+  );
+
   test("a run whose whole report stands is over, though its process goes on, and the process is killed", async () => {
     const report = path.join(scratch, "reported.json");
     const started = Date.now();
@@ -282,17 +304,18 @@ describe("a run", () => {
     expect(fs.readFileSync(report, "utf8")).toBe("{}\n");
   });
 
-  test("a run that ends by itself after its report keeps its exit code, and nothing is killed once it has ended", async () => {
+  test("a run that ends by itself after its report keeps its exit code, and nothing is killed once it is answered", async () => {
     const report = path.join(scratch, "ended.json");
     const killed: number[] = [];
     const run = await runInstallerChild(
       { installer: STUB, command: "install", args: ["report", "0"], report, env: {} },
-      { killProcess: (pid) => void killed.push(pid) },
+      { platform: "linux", killProcess: (pid) => void killed.push(pid) },
     );
     expect([run.code, run.signal, run.stdout]).toEqual([7, null, "stub: reported\n"]);
-    // Two looks later: the process group's id can be another's by then.
+    // What it left in its group was killed as it ended. Two looks later the group's id can be another's.
+    expect(killed).toHaveLength(1);
     await Bun.sleep(250);
-    expect(killed).toEqual([]);
+    expect(killed).toHaveLength(1);
   });
 
   // On Windows the child is killed by its own handle, which no case here can see.
@@ -379,14 +402,16 @@ describe("a run", () => {
 
   test("a signal that aborts once the run has ended signals nothing, and a run with no signal is never cancelled", async () => {
     const cancel = new AbortController();
-    const killProcess = mock(() => {});
+    const killProcess = mock((_pid: number, _signal: NodeJS.Signals) => {});
     const run = await runInstallerChild(
       { installer: STUB, command: "install", args: ["echo", "0"], report: NO_REPORT, env: {}, signal: cancel.signal },
       { platform: "linux", killProcess },
     );
+    // What was left of the group when the installer ended, and nothing after it.
+    expect(killProcess.mock.calls.map(([, signal]) => signal)).toEqual(["SIGKILL"]);
     cancel.abort();
     expect([run.code, run.cancelled]).toEqual([0, false]);
-    expect(killProcess).not.toHaveBeenCalled();
+    expect(killProcess).toHaveBeenCalledTimes(1);
     const unsignalled = await runInstallerChild({
       installer: STUB,
       command: "install",
@@ -521,6 +546,22 @@ describe("the server's shutdown", () => {
     } finally {
       error.mockRestore();
     }
+  });
+});
+
+describe("killing what an installer left, per platform", () => {
+  const refusing = (code: string) => () => {
+    throw Object.assign(new Error(`kill ${code}`), { code });
+  };
+
+  test("its process group is killed on POSIX and nothing on Windows, and a group with no live member is no error", () => {
+    const killProcess = mock((_pid: number, _signal: NodeJS.Signals) => {});
+    killLeftBehind(4321, "linux", killProcess);
+    expect(killProcess.mock.calls).toEqual([[-4321, "SIGKILL"]]);
+    killLeftBehind(4321, "win32", killProcess);
+    expect(killProcess).toHaveBeenCalledTimes(1);
+    for (const code of ["ESRCH", "EPERM"]) killLeftBehind(4321, "darwin", refusing(code));
+    expect(() => killLeftBehind(4321, "linux", refusing("EINVAL"))).toThrow("kill EINVAL");
   });
 });
 
